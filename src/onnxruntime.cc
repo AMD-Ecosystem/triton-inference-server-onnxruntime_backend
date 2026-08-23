@@ -782,6 +782,9 @@ ModelState::LoadModel(
             if (name == kMIGraphXExecutionAccelerator) {
               // Build MIGraphX provider options as string key-value pairs
               // so the stream pointer can be passed via the ProviderOptions map.
+              // This instance's HIP stream is passed as "user_compute_stream"
+              // so the plugin adopts it instead of creating its own, unifying
+              // Triton's I/O copies and the model's compute onto one stream.
               std::vector<std::string> keys, values;
               std::string int8_calibration_table_name;
               std::string model_cache_dir;
@@ -863,6 +866,20 @@ ModelState::LoadModel(
                             .c_str());
                   }
                 }
+              }
+
+              // Hand this instance's compute stream to the plugin so it adopts
+              // the stream instead of creating its own. The V2 append is
+              // string-only, so the handle is passed as a decimal pointer
+              // address; the plugin parses it back to the hipStream_t (matching
+              // the classic built-in EP's user_compute_stream). A non-null handle
+              // implies has_user_compute_stream on the plugin side.
+              if (stream != nullptr) {
+                keys.push_back("user_compute_stream");
+                values.push_back(std::to_string(
+                    reinterpret_cast<uintptr_t>(stream)));
+                keys.push_back("has_user_compute_stream");
+                values.push_back("1");
               }
 
               RETURN_IF_ERROR(OnnxLoader::AppendMIGraphXExecutionProvider(

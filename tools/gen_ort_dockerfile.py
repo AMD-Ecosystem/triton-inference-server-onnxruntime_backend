@@ -25,6 +25,23 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+# Modifications Copyright (c) 2024-2025 Advanced Micro Devices, Inc.
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+
 import argparse
 import multiprocessing
 import os
@@ -193,6 +210,7 @@ def dockerfile_for_linux(output_file):
 # Ensure apt-get won't prompt for selecting options
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
+ENV CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 # The Onnx Runtime dockerfile is the collection of steps in
 # https://github.com/microsoft/onnxruntime/tree/master/dockerfiles
@@ -215,7 +233,7 @@ RUN dnf install -y \\
 
 ENV PATH="/opt/_internal/pipx/shared/bin:$PATH"
 RUN pip3 install \\
-       cmake==4.0.3 \\
+       cmake==3.31.10 \\
        numpy \\
        packaging \\
        patchelf==0.17.2 \\
@@ -279,13 +297,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\
         zip
 
 RUN pip3 install \\
-       cmake==4.0.3 \\
+       cmake==3.31.10 \\
        numpy \\
        packaging \\
        patchelf==0.17.2 \\
        wheel>=0.35.1
 
 ENV VERBOSE=1
+"""
+
+    # ROCm: pip-install MIGraphX + ORT (no source build)
+    if FLAGS.enable_rocm:
+        df += """
+# ROCm 10.2.0 RC1 omits this file; some tools expect /^X.Y.Z-.*$/
+RUN mkdir -p /opt/rocm/.info && echo '10.2.0-0' > /opt/rocm/.info/version
+RUN apt-get update && \\
+    apt-get install -y --no-install-recommends \\
+        ca-certificates curl git python3-dev python3-pip python3-venv \\
+        patchelf wget \\
+    && rm -rf /var/lib/apt/lists/*
 """
 
     if FLAGS.ort_openvino is not None:
@@ -337,11 +367,34 @@ ENV PYTHONPATH=$INTEL_OPENVINO_DIR/python/python3.12:$INTEL_OPENVINO_DIR/python/
             openvino_toolkit_filename, openvino_folder_name
         )
 
+    # ROCm 10.2.0: install MIGraphX then ONNX Runtime MIGraphX EP from AMD pip.
+    # https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/inference/migraphx.html
+    # https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/inference/onnxruntime.html
+    # The whl-next index has no rocm10.2.0 build. 2.18.0+rocm10.1.0 is the newest
+    # wheel published for both CPython 3.12 and 3.14.
+    if FLAGS.enable_rocm:
+        df += """
+RUN pip3 install --no-cache-dir wheel
+RUN pip3 install --no-cache-dir \\
+      --index-url https://stable.repo.amd.com/rocm/migraphx/whl-next/ \\
+      --extra-index-url https://pypi.org/simple \\
+      "migraphx==2.18.0+rocm10.1.0"
+RUN pip3 install --no-cache-dir \\
+      --extra-index-url https://stable.repo.amd.com/rocm/onnxruntime/whl-next/ \\
+      "onnxruntime-ep-migraphx==1.0.0+rocm10.1.0"
+
+RUN SP=$(python3 -c "import site; print(site.getsitepackages()[0])") && \\
+    ORT_SO=$(ls $SP/onnxruntime/capi/libonnxruntime.so.* | head -1) && \\
+    ln -sf "$ORT_SO" $SP/onnxruntime/capi/libonnxruntime.so.1 && \\
+    ln -sf "$ORT_SO" $SP/onnxruntime/capi/libonnxruntime.so && \\
+    echo "ORT_SO=$ORT_SO SP=$SP" && \\
+    python3 -c "import onnxruntime as ort, onnxruntime_ep_migraphx as m; print('providers_before_register', ort.get_available_providers()); print('ep_names', m.get_ep_names()); print('ep_libs', m.get_library_paths())"
+"""
     ## TEMPORARY: Using the tensorrt-8.0 branch until ORT 1.9 release to enable ORT backend with TRT 8.0 support.
     # For ORT versions 1.8.0 and below the behavior will remain same. For ORT version 1.8.1 we will
     # use tensorrt-8.0 branch instead of using rel-1.8.1
     # From ORT 1.9 onwards we will switch back to using rel-* branches
-    if FLAGS.ort_version == "1.8.1":
+    elif FLAGS.ort_version == "1.8.1":
         df += """
 #
 # ONNX Runtime build
@@ -378,12 +431,14 @@ ARG ONNXRUNTIME_BUILD_CONFIG
 RUN git clone -b rel-${ONNXRUNTIME_VERSION} --recursive ${ONNXRUNTIME_REPO} onnxruntime
         """
 
-    if FLAGS.onnx_tensorrt_tag != "":
-        df += """
+    # Skip onnx-tensorrt tag and build for ROCm (using pre-built)
+    if not FLAGS.enable_rocm:
+        if FLAGS.onnx_tensorrt_tag != "":
+            df += """
     RUN (cd /workspace/onnxruntime/cmake/external/onnx-tensorrt && git fetch origin {}:ortrefbranch && git checkout ortrefbranch)
     """.format(
-            FLAGS.onnx_tensorrt_tag
-        )
+                FLAGS.onnx_tensorrt_tag
+            )
 
     ep_flags = ""
     if FLAGS.enable_gpu:
@@ -418,35 +473,86 @@ RUN git clone -b rel-${ONNXRUNTIME_VERSION} --recursive ${ONNXRUNTIME_REPO} onnx
     else:
         cuda_archs = "75-real;80-real;86-real;90-real;100f;110f;120f"
 
-    df += """
+    # Skip build.sh for ROCm (using pre-built)
+    if not FLAGS.enable_rocm:
+        df += """
 WORKDIR /workspace/onnxruntime
 ARG COMMON_BUILD_ARGS="--config ${{ONNXRUNTIME_BUILD_CONFIG}} --skip_submodule_sync --build_shared_lib \
     --compile_no_warning_as_error --build_dir /workspace/build --cmake_extra_defines CMAKE_CUDA_ARCHITECTURES='{}'  --cmake_extra_defines CMAKE_POLICY_VERSION_MINIMUM=3.5 --build_wheel"
 """.format(
-        cuda_archs
-    )
-
-    # Cap ONNX Runtime build parallelism to avoid OOM on swap-less builders
-    # (see TRI-1550). Values are computed in Python and baked in as literals so
-    # the build stage stays free of shell logic (portable across Debian/RHEL).
-    nvcc_threads = 2
-    ort_jobs = build_parallelism(nvcc_threads)
-    print(
-        "[INFO] ONNX Runtime build parallelism: --parallel {} --nvcc_threads {} "
-        "(usable cores {}, MemAvailable {})".format(
-            ort_jobs,
-            nvcc_threads,
-            usable_cpu_count(),
-            "{:.1f} GB".format(available_memory_gb())
-            if available_memory_gb() is not None
-            else "unknown",
+            cuda_archs
         )
-    )
-    df += """
+
+        # Cap ONNX Runtime build parallelism to avoid OOM on swap-less builders
+        # (see TRI-1550). Values are computed in Python and baked in as literals so
+        # the build stage stays free of shell logic (portable across Debian/RHEL).
+        nvcc_threads = 2
+        ort_jobs = build_parallelism(nvcc_threads)
+        print(
+            "[INFO] ONNX Runtime build parallelism: --parallel {} --nvcc_threads {} "
+            "(usable cores {}, MemAvailable {})".format(
+                ort_jobs,
+                nvcc_threads,
+                usable_cpu_count(),
+                "{:.1f} GB".format(available_memory_gb())
+                if available_memory_gb() is not None
+                else "unknown",
+            )
+        )
+        df += """
 RUN ./build.sh ${{COMMON_BUILD_ARGS}} --parallel {} --nvcc_threads {} --update --build {}
 """.format(
-        ort_jobs, nvcc_threads, ep_flags
-    )
+            ort_jobs, nvcc_threads, ep_flags
+        )
+
+    # ROCm: Copy built ONNX Runtime artifacts to /opt/onnxruntime
+    if FLAGS.enable_rocm:
+        df += """
+#
+# Stage C++ artifacts for the Triton onnxruntime backend
+#
+WORKDIR /workspace
+RUN mkdir -p /opt/onnxruntime/lib /opt/onnxruntime/include /opt/onnxruntime/bin /opt/onnxruntime/test
+
+# Stage ORT + MIGraphX shared libraries from the pip install into /opt/onnxruntime
+RUN SP=$(python3 -c "import site; print(site.getsitepackages()[0])") && \\
+    CAPI=$SP/onnxruntime/capi && \\
+    DST=/opt/onnxruntime/lib && \\
+    cp -a $CAPI/libonnxruntime.so* $DST/ 2>/dev/null || true && \\
+    cp -a $CAPI/libonnxruntime_providers_*.so* $DST/ 2>/dev/null || true && \\
+    find $SP $SP/migraphx_libs /opt/rocm/lib -maxdepth 4 \\
+      \\( -name 'libmigraphx*.so*' -o -name '*onnxruntime_ep*.so*' \\) \\
+      -exec cp -a {} $DST/ \\; 2>/dev/null || true && \\
+    ls -l $DST && \\
+    test -n "$(ls $DST/libonnxruntime.so.* 2>/dev/null)" && \\
+    cd $DST && \\
+    ORT_SO=$(ls libonnxruntime.so.* | head -1) && \\
+    ln -sfn $ORT_SO libonnxruntime.so.1 && \\
+    ln -sfn $ORT_SO libonnxruntime.so && \\
+    echo 1.29.0 > /opt/onnxruntime/ort_onnx_version.txt && \\
+    printf '%s\\n' $CAPI $SP/migraphx_libs $DST > /etc/ld.so.conf.d/triton-ort.conf && \\
+    ldconfig && \\
+    ls -l $DST
+
+# C headers are not in the pip wheel; fetch the matching ORT 1.29 public headers
+RUN for h in onnxruntime_c_api.h onnxruntime_session_options_config_keys.h \\
+        onnxruntime_ep_c_api.h onnxruntime_error_code.h; do \\
+      wget -q -O /opt/onnxruntime/include/$h \\
+        https://raw.githubusercontent.com/microsoft/onnxruntime/v1.29.0/include/onnxruntime/core/session/$h; \\
+    done && \\
+    wget -q -O /opt/onnxruntime/include/cpu_provider_factory.h \\
+      https://raw.githubusercontent.com/microsoft/onnxruntime/v1.29.0/include/onnxruntime/core/providers/cpu/cpu_provider_factory.h && \\
+    ls -l /opt/onnxruntime/include /opt/onnxruntime/lib
+
+RUN cd /opt/onnxruntime/lib && \\
+    for i in `find . -mindepth 1 -maxdepth 1 -type f -name '*\\.so*'`; do \\
+        patchelf --set-rpath '$ORIGIN' $i || true; \\
+    done
+"""
+        # Write dockerfile and return early for ROCm
+        with open(output_file, "w") as dfile:
+            dfile.write(df)
+        return
 
     df += """
 #
@@ -551,15 +657,16 @@ CMD ["/bin/bash"]
 
 
 def preprocess_gpu_flags():
-    if "CUDNN_VERSION" in os.environ:
-        if FLAGS.cudnn_home is None:
-            FLAGS.cudnn_home = "/usr"
+    if not FLAGS.enable_rocm:
+        if "CUDNN_VERSION" in os.environ:
+            if FLAGS.cudnn_home is None:
+                FLAGS.cudnn_home = "/usr"
 
-    if FLAGS.cuda_home is None:
-        FLAGS.cuda_home = "/usr/local/cuda"
+        if FLAGS.cuda_home is None:
+            FLAGS.cuda_home = "/usr/local/cuda"
 
-    if (FLAGS.cuda_home is None) or (FLAGS.cudnn_home is None):
-        print("error: linux build requires --cudnn-home and --cuda-home")
+        if (FLAGS.cuda_home is None) or (FLAGS.cudnn_home is None):
+            print("error: linux build requires --cudnn-home and --cuda-home")
 
     if FLAGS.tensorrt_home is None:
         if target_platform() == "rhel":
@@ -569,6 +676,11 @@ def preprocess_gpu_flags():
                 FLAGS.tensorrt_home = "/usr/local/cuda/targets/x86_64-linux/"
         else:
             FLAGS.tensorrt_home = "/usr/src/tensorrt"
+
+    # ROCm defaults
+    if FLAGS.enable_rocm:
+        if FLAGS.rocm_home is None:
+            FLAGS.rocm_home = "/opt/rocm"
 
 
 if __name__ == "__main__":
@@ -635,8 +747,49 @@ if __name__ == "__main__":
         help="TRT version.",
     )
 
+    # ROCm/MIGraphX arguments
+    parser.add_argument(
+        "--enable-rocm", action="store_true", required=False, help="Enable ROCm GPU support"
+    )
+    parser.add_argument(
+        "--rocm-version", type=str, required=False, help="Version for ROCm."
+    )
+    parser.add_argument(
+        "--rocm-home", type=str, required=False, help="Home directory for ROCm."
+    )
+    parser.add_argument(
+        "--ort-migraphx",
+        action="store_true",
+        required=False,
+        help="Enable MIGraphX execution provider.",
+    )
+    parser.add_argument(
+        "--onnxruntime-repo",
+        type=str,
+        default="https://github.com/ROCm/onnxruntime",
+        help="ONNX Runtime (ROCm) git repo URL for build-from-source.",
+    )
+    parser.add_argument(
+        "--onnxruntime-branch",
+        type=str,
+        default="target_batch_compile",
+        help="ONNX Runtime (ROCm) git branch for build-from-source.",
+    )
+    parser.add_argument(
+        "--migraphx-repo",
+        type=str,
+        default="https://github.com/ROCm/AMDMIGraphX.git",
+        help="MIGraphX git repo URL for build-from-source.",
+    )
+    parser.add_argument(
+        "--migraphx-branch",
+        type=str,
+        default="release/rocm-rel-7.2",
+        help="MIGraphX git branch for build-from-source.",
+    )
+
     FLAGS = parser.parse_args()
-    if FLAGS.enable_gpu:
+    if FLAGS.enable_gpu or FLAGS.enable_rocm:
         preprocess_gpu_flags()
 
     print(f"[INFO] Print stored values used for {FLAGS.output} generation")

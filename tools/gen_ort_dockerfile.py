@@ -534,15 +534,12 @@ RUN SP=$(python3 -c "import site; print(site.getsitepackages()[0])") && \\
     ldconfig && \\
     ls -l $DST
 
-# C headers are not in the pip wheel; fetch the matching ORT 1.29 public headers
-RUN for h in onnxruntime_c_api.h onnxruntime_session_options_config_keys.h \\
-        onnxruntime_ep_c_api.h onnxruntime_error_code.h; do \\
-      wget -q -O /opt/onnxruntime/include/$h \\
-        https://raw.githubusercontent.com/microsoft/onnxruntime/v1.29.0/include/onnxruntime/core/session/$h; \\
-    done && \\
-    wget -q -O /opt/onnxruntime/include/cpu_provider_factory.h \\
-      https://raw.githubusercontent.com/microsoft/onnxruntime/v1.29.0/include/onnxruntime/core/providers/cpu/cpu_provider_factory.h && \\
-    ls -l /opt/onnxruntime/include /opt/onnxruntime/lib
+# C headers are not in the pip wheel. Copy the ORT 1.29.0 public headers that
+# are vendored with this backend (tools/ort_headers/1.29.0). They are copied
+# from the build context rather than downloaded, because GitHub raw paths for
+# microsoft/onnxruntime are not reachable from every build host.
+COPY tools/ort_headers/1.29.0/ /opt/onnxruntime/include/
+RUN ls -l /opt/onnxruntime/include /opt/onnxruntime/lib
 
 RUN cd /opt/onnxruntime/lib && \\
     for i in `find . -mindepth 1 -maxdepth 1 -type f -name '*\\.so*'`; do \\

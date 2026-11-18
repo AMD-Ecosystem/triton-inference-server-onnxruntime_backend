@@ -301,6 +301,24 @@ backend config. Config values provided in model config will be ignored.
 --backend-config=onnxruntime,enable-global-threadpool=<0,1>, --backend-config=onnxruntime,intra_op_thread_count=<int> , --backend-config=onnxruntime,inter_op_thread_count=<int>
 ```
 
+#### Persistent input binding (MIGraphX)
+
+For batched models the backend gathers each input into an instance-owned
+staging buffer and keeps the ORT `IoBinding` across runs. On CPU that buffer is
+pinned host memory.
+
+The MIGraphX plugin EP captures HIP graphs on the first `RunWithBinding`. If
+the bound `OrtValue` is host-pinned, later overwrites of that host buffer are
+not copied again, so every request after the first at a given batch size
+returns the first request's outputs. For GPU instances that use the `migraphx`
+execution accelerator, staging is therefore allocated **on the device**. The
+collector issues an H2D into the same GPU pointer each run; the graph re-reads
+device memory and outputs stay correct. `max_batch_size` and dynamic batching
+are unchanged.
+
+Set `parameters { key: "persistent_input_binding" value: { string_value: "0" } }`
+to turn the optimization off and build a new binding every run (correct, slower).
+
 #### Default Max Batch Size
 
 The default-max-batch-size value is used for max_batch_size during

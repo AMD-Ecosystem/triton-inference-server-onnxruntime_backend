@@ -428,25 +428,33 @@ ENV MIGRAPHX_ENABLE_MLIR_GEG_FUSION=1
 ENV MIGRAPHX_ENABLE_REWRITE_DOT=1
 
 #
-# Fetch prebuilt ONNX Runtime core (EP-agnostic) from the upstream GitHub
-# release instead of building it from source. ONNX Runtime core does not need
-# ROCm: all MIGraphX support is provided out-of-tree by the plugin EP built
-# below, so the generic linux-x64 package is sufficient and avoids the long,
-# network-heavy ONNX Runtime source build.
+# Fetch prebuilt ONNX Runtime core (EP-agnostic) from NuGet instead of the
+# upstream GitHub release tarball. microsoft/onnxruntime (source, tags, and
+# release assets) returned 404 as of 2026-11-17; NuGet still publishes
+# Microsoft.ML.OnnxRuntime. ONNX Runtime core does not need ROCm: all MIGraphX
+# support is provided out-of-tree by the plugin EP built below, so the generic
+# linux-x64 native library is sufficient and avoids the long, network-heavy
+# ONNX Runtime source build.
 #
-# The upstream release tarball ships include/ + lib/ only (no CMake package
-# config), so we synthesize a minimal onnxruntimeConfig.cmake that exposes the
-# onnxruntime::onnxruntime imported target expected by the plugin's
-# find_package(onnxruntime) (src/CMakeLists.txt).
+# The nupkg ships C/C++ headers under build/native/include/ and the linux-x64
+# shared library under runtimes/linux-x64/native/ (plus other platforms we
+# ignore). We restage those into include/ + lib/, then synthesize a minimal
+# onnxruntimeConfig.cmake that exposes the onnxruntime::onnxruntime imported
+# target expected by the plugin's find_package(onnxruntime) (src/CMakeLists.txt).
 #
 ARG ONNXRUNTIME_DIST=/opt/onnxruntime-dist
 RUN (command -v curl >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends curl ca-certificates)) && \\
-    mkdir -p ${{ONNXRUNTIME_DIST}} && \\
+    mkdir -p ${{ONNXRUNTIME_DIST}}/include ${{ONNXRUNTIME_DIST}}/lib && \\
     cd /tmp && \\
-    curl -fSL -o ort.tgz \\
-      https://github.com/microsoft/onnxruntime/releases/download/v${{ONNXRUNTIME_VERSION}}/onnxruntime-linux-x64-${{ONNXRUNTIME_VERSION}}.tgz && \\
-    tar -xzf ort.tgz --strip-components=1 -C ${{ONNXRUNTIME_DIST}} && \\
-    rm ort.tgz && \\
+    curl -fSL -o ort.nupkg \\
+      https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${{ONNXRUNTIME_VERSION}}/microsoft.ml.onnxruntime.${{ONNXRUNTIME_VERSION}}.nupkg && \\
+    python3 -c "import zipfile; zipfile.ZipFile('/tmp/ort.nupkg').extractall('/tmp/ort_nupkg')" && \\
+    cp /tmp/ort_nupkg/build/native/include/* ${{ONNXRUNTIME_DIST}}/include/ && \\
+    cp /tmp/ort_nupkg/runtimes/linux-x64/native/libonnxruntime.so ${{ONNXRUNTIME_DIST}}/lib/ && \\
+    (cp /tmp/ort_nupkg/runtimes/linux-x64/native/libonnxruntime_providers_shared.so ${{ONNXRUNTIME_DIST}}/lib/ || true) && \\
+    rm -rf /tmp/ort.nupkg /tmp/ort_nupkg && \\
+    test -s ${{ONNXRUNTIME_DIST}}/lib/libonnxruntime.so && \\
+    test -s ${{ONNXRUNTIME_DIST}}/include/onnxruntime_c_api.h && \\
     mkdir -p ${{ONNXRUNTIME_DIST}}/lib/cmake/onnxruntime && \\
     printf '%s\\n' \\
       'get_filename_component(_ort_root "${{CMAKE_CURRENT_LIST_DIR}}/../../.." ABSOLUTE)' \\
@@ -456,7 +464,7 @@ RUN (command -v curl >/dev/null 2>&1 || (apt-get update && apt-get install -y --
       '  INTERFACE_INCLUDE_DIRECTORIES "${{_ort_root}}/include")' \\
       "set(onnxruntime_VERSION ${{ONNXRUNTIME_VERSION}})" \\
       > ${{ONNXRUNTIME_DIST}}/lib/cmake/onnxruntime/onnxruntimeConfig.cmake && \\
-    echo "ONNX Runtime ${{ONNXRUNTIME_VERSION}} prebuilt core staged at ${{ONNXRUNTIME_DIST}}"
+    echo "ONNX Runtime ${{ONNXRUNTIME_VERSION}} prebuilt core staged at ${{ONNXRUNTIME_DIST}} from NuGet"
 
 #
 # Build the out-of-tree MIGraphX plugin EP (onnxruntime-ep-amdgpu ->
@@ -644,14 +652,14 @@ RUN mkdir -p /opt/onnxruntime/lib /opt/onnxruntime/include
 
 # Copy the ONNX Runtime core shared libraries from the prebuilt dist.
 # Note: the built-in MIGraphX provider is no longer built; MIGraphX is provided
-# by the plugin EP (libmigraphx-ep.so) staged below. The prebuilt tarball may not
+# by the plugin EP (libmigraphx-ep.so) staged below. The NuGet nupkg may not
 # ship libonnxruntime_providers_shared.so, which is not required by the plugin EP
 # path, so that copy is best-effort.
 RUN cp -P /opt/onnxruntime-dist/lib/libonnxruntime.so* /opt/onnxruntime/lib/ && \\
     cd /opt/onnxruntime/lib && \\
     ORT_SO=$(basename "$(readlink -f libonnxruntime.so)") && \\
-    ln -sf "$ORT_SO" libonnxruntime.so.1 && \\
-    ln -sf "$ORT_SO" libonnxruntime.so && \\
+    ln -sfn "$ORT_SO" libonnxruntime.so.1 && \\
+    if [ "$ORT_SO" != "libonnxruntime.so" ]; then ln -sfn "$ORT_SO" libonnxruntime.so; fi && \\
     (cp /opt/onnxruntime-dist/lib/libonnxruntime_providers_shared.so /opt/onnxruntime/lib/ 2>/dev/null || \\
      echo "libonnxruntime_providers_shared.so not present in prebuilt dist (not required for plugin EP)")
 

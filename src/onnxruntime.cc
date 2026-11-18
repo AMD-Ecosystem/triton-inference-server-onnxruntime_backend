@@ -308,6 +308,10 @@ class ModelState : public BackendModel {
     return model_outputs_;
   }
 
+  // True after a GPU instance appends the MIGraphX plugin EP. Host-pinned
+  // persistent IOBinding is not refreshed by that EP after the first run.
+  bool UsesMIGraphX() const { return uses_migraphx_; }
+
  private:
   ModelState(TRITONBACKEND_Model* triton_model);
   TRITONSERVER_Error* AutoCompleteConfig();
@@ -326,6 +330,7 @@ class ModelState : public BackendModel {
   // is specified both in the output section and state section, it indicates
   // that the backend must return the output state to the client too.
   std::map<std::string, std::pair<int64_t, int64_t>> model_outputs_;
+  bool uses_migraphx_{false};
 };
 
 TRITONSERVER_Error*
@@ -937,6 +942,7 @@ ModelState::LoadModel(
 #endif  // TRITON_ENABLE_ONNXRUNTIME_TENSORRT
 #ifdef TRITON_ENABLE_ONNXRUNTIME_MIGRAPHX
             if (name == kMIGraphXExecutionAccelerator) {
+              uses_migraphx_ = true;
               // Build MIGraphX provider options as string key-value pairs
               // so the stream pointer can be passed via the ProviderOptions map.
               // This instance's HIP stream is passed as "user_compute_stream"
@@ -1783,8 +1789,11 @@ class ModelInstanceState : public BackendModelInstance {
   // steady-state cost of an input is one collector gather and nothing else.
   // Everything the per-run loop needs for one input, resolved at load and
   // never modified afterwards, so 'name.c_str()' stays valid for ORT.
-  // Each staging slot is a separate pinned buffer, so one batch can be
-  // gathered while another is still being read by the GPU.
+  // Each staging slot is a separate buffer, so one batch can be gathered
+  // while another is still being read by the GPU. CPU / non-MIGraphX GPU
+  // models stage in pinned host memory. MIGraphX GPU models stage on the
+  // device: the plugin EP's HIP graphs do not re-copy from a host-pinned
+  // OrtValue after the first RunWithBinding.
   struct StagingSlot {
     BackendMemory* memory{nullptr};
     char* base{nullptr};
@@ -1807,6 +1816,12 @@ class ModelInstanceState : public BackendModelInstance {
   };
 
   bool use_persistent_input_binding_{false};
+  // 1 (default) enables persistent binding for eligible models. 0 disables it
+  // and uses a new OrtIoBinding every run. MIGraphX GPU instances still enable
+  // persistent binding when this is 1, but stage on the device (see
+  // persistent_on_device_).
+  int persistent_input_binding_{1};
+  bool persistent_on_device_{false};
   std::vector<PersistentInput> persistent_inputs_;
   // One map per staging slot, keyed by batch size: each slot's OrtValues
   // wrap that slot's own buffers.
@@ -2136,6 +2151,8 @@ ModelInstanceState::ReadThreadingParameters()
         params, "pipeline_depth", &pipeline_depth_, 0));
     RETURN_IF_ERROR(TryParseModelStringParameter(
         params, "gather_threads", &gather_thread_count_, 1));
+    RETURN_IF_ERROR(TryParseModelStringParameter(
+        params, "persistent_input_binding", &persistent_input_binding_, 1));
   }
   RETURN_ERROR_IF_TRUE(
       completion_thread_count_ < 0, TRITONSERVER_ERROR_INVALID_ARG,
@@ -2169,6 +2186,16 @@ ModelInstanceState::StartBackgroundThreads()
   if (!use_persistent_input_binding_) {
     direct_input_gather_ = 0;
     pipeline_depth_ = 0;
+  }
+  // Direct gather is a host memcpy into the staging buffer. Device staging
+  // (MIGraphX) must go through the collector so the copy is an H2D.
+  if (persistent_on_device_ && direct_input_gather_ != 0) {
+    LOG_MESSAGE(
+        TRITONSERVER_LOG_WARN,
+        (std::string("direct_input_gather is ignored for '") + Name() +
+         "'; MIGraphX persistent inputs are staged on the GPU")
+            .c_str());
+    direct_input_gather_ = 0;
   }
   if (direct_input_gather_ != 0) {
     const size_t parts = std::max<size_t>(
@@ -3077,6 +3104,14 @@ TRITONSERVER_Error*
 ModelInstanceState::InitPersistentInputBinding()
 {
   use_persistent_input_binding_ = false;
+  persistent_on_device_ = false;
+
+  if (persistent_input_binding_ == 0) {
+    LOG_MESSAGE(
+        TRITONSERVER_LOG_INFO,
+        "persistent input binding disabled by model parameter");
+    return nullptr;
+  }
 
   // Needs a batch dimension to key bindings on, and every input must be
   // present in every request with a row size known at init.
@@ -3130,6 +3165,15 @@ ModelInstanceState::InitPersistentInputBinding()
   }
 
   const size_t max_batch = static_cast<size_t>(model_state_->MaxBatchSize());
+
+  // MIGraphX + HIP graphs capture the first H2D from a host-pinned OrtValue
+  // and ignore later overwrites of that host buffer. Staging on the device and
+  // letting the collector H2D into the same GPU pointer each run is the path
+  // that stays correct (the EP re-reads device memory).
+  const bool want_device_staging =
+      (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) &&
+      model_state_->UsesMIGraphX() && (cuda_allocator_info_ != nullptr);
+
   persistent_inputs_.reserve(names.size());
   for (const auto& name : names) {
     const auto& info = input_tensor_infos_.find(name)->second;
@@ -3147,11 +3191,38 @@ ModelInstanceState::InitPersistentInputBinding()
                                    ConvertFromOnnxDataType(info.type_));
     pi.slots.resize(staging_slots_);
     for (auto& slot : pi.slots) {
-      RETURN_IF_ERROR(BackendMemory::Create(
-          model_state_->TritonMemoryManager(),
-          {BackendMemory::AllocationType::CPU_PINNED_POOL,
-           BackendMemory::AllocationType::CPU},
-          0 /* memory_type_id */, pi.row_bytes * max_batch, &slot.memory));
+      TRITONSERVER_Error* alloc_err = nullptr;
+      if (want_device_staging) {
+        alloc_err = BackendMemory::Create(
+            model_state_->TritonMemoryManager(),
+            {BackendMemory::AllocationType::GPU}, DeviceId(),
+            pi.row_bytes * max_batch, &slot.memory);
+        if (alloc_err != nullptr) {
+          // Do not fall back to host-pinned staging: that is the stale-output
+          // path for this EP. Drop persistent binding instead.
+          TRITONSERVER_ErrorDelete(alloc_err);
+          for (auto& drop : persistent_inputs_) {
+            for (auto& s : drop.slots) {
+              delete s.memory;
+              s.memory = nullptr;
+            }
+          }
+          persistent_inputs_.clear();
+          LOG_MESSAGE(
+              TRITONSERVER_LOG_WARN,
+              (std::string("MIGraphX persistent GPU staging failed for '") +
+               Name() +
+               "'; falling back to per-run IOBinding so outputs stay correct")
+                  .c_str());
+          return nullptr;
+        }
+      } else {
+        RETURN_IF_ERROR(BackendMemory::Create(
+            model_state_->TritonMemoryManager(),
+            {BackendMemory::AllocationType::CPU_PINNED_POOL,
+             BackendMemory::AllocationType::CPU},
+            0 /* memory_type_id */, pi.row_bytes * max_batch, &slot.memory));
+      }
       slot.base = slot.memory->MemoryPtr();
       slot.memory_type = slot.memory->MemoryType();
       slot.memory_type_id = slot.memory->MemoryTypeId();
@@ -3160,12 +3231,14 @@ ModelInstanceState::InitPersistentInputBinding()
   persistent_bindings_.resize(staging_slots_);
 
   use_persistent_input_binding_ = true;
+  persistent_on_device_ = want_device_staging;
   LOG_MESSAGE(
       TRITONSERVER_LOG_INFO,
       (std::string("persistent input binding enabled for ") +
        std::to_string(persistent_inputs_.size()) + " inputs at max batch " +
        std::to_string(max_batch) + ", staging slots " +
-       std::to_string(staging_slots_))
+       std::to_string(staging_slots_) + ", staging " +
+       (persistent_on_device_ ? "GPU" : "host-pinned"))
           .c_str());
   return nullptr;
 }
@@ -3225,8 +3298,11 @@ ModelInstanceState::SetInputTensorsPersistent(
       std::vector<int64_t> batchn_shape(pi.dims.begin(), pi.dims.end());
       batchn_shape[0] = static_cast<int64_t>(total_batch_size);
       entry.input_tensors.emplace_back(nullptr);
+      const OrtMemoryInfo* allocator_info =
+          (stg.memory_type == TRITONSERVER_MEMORY_GPU) ? cuda_allocator_info_
+                                                       : cpu_allocator_info_;
       RETURN_IF_ORT_ERROR(ort_api->CreateTensorWithDataAsOrtValue(
-          cpu_allocator_info_, stg.base, batchn_byte_size, batchn_shape.data(),
+          allocator_info, stg.base, batchn_byte_size, batchn_shape.data(),
           batchn_shape.size(), pi.type, &entry.input_tensors.back()));
       RETURN_IF_ORT_ERROR(ort_api->BindInput(
           entry.binding, pi.name.c_str(), entry.input_tensors.back()));

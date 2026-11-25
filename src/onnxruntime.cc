@@ -833,7 +833,9 @@ ModelState::LoadModel(
                   } else if (param_key == "migraphx_model_cache_dir") {
                     RETURN_IF_ERROR(params.MemberAsString(
                         param_key.c_str(), &model_cache_dir));
-                    keys.push_back("migraphx_model_cache_dir");
+                    // The MIGraphX plugin EP names these two options without
+                    // the migraphx_ prefix and rejects the prefixed names.
+                    keys.push_back("cache_dir");
                     values.push_back(model_cache_dir);
                   } else if (param_key == "migraphx_max_dynamic_batch") {
                     RETURN_IF_ERROR(params.MemberAsString(
@@ -841,7 +843,7 @@ ModelState::LoadModel(
                     size_t max_dynamic_batch;
                     RETURN_IF_ERROR(ParseUnsignedLongLongValue(
                         value_string, &max_dynamic_batch));
-                    keys.push_back("migraphx_max_dynamic_batch");
+                    keys.push_back("max_dynamic_batch");
                     values.push_back(std::to_string(max_dynamic_batch));
                   } else if (param_key == "migraphx_exhaustive_tune") {
                     RETURN_IF_ERROR(params.MemberAsString(

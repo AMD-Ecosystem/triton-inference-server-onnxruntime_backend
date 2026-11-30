@@ -102,8 +102,7 @@ class WorkQueue {
  public:
   ~WorkQueue() { Stop(); }
 
-  void Start(
-      size_t thread_count, size_t max_depth, std::function<void(T&)> fn)
+  void Start(size_t thread_count, size_t max_depth, std::function<void(T&)> fn)
   {
     max_depth_ = max_depth;
     fn_ = std::move(fn);
@@ -944,10 +943,11 @@ ModelState::LoadModel(
             if (name == kMIGraphXExecutionAccelerator) {
               uses_migraphx_ = true;
               // Build MIGraphX provider options as string key-value pairs
-              // so the stream pointer can be passed via the ProviderOptions map.
-              // This instance's HIP stream is passed as "user_compute_stream"
-              // so the plugin adopts it instead of creating its own, unifying
-              // Triton's I/O copies and the model's compute onto one stream.
+              // so the stream pointer can be passed via the ProviderOptions
+              // map. This instance's HIP stream is passed as
+              // "user_compute_stream" so the plugin adopts it instead of
+              // creating its own, unifying Triton's I/O copies and the model's
+              // compute onto one stream.
               std::vector<std::string> keys, values;
               std::string int8_calibration_table_name;
               std::string model_cache_dir;
@@ -996,8 +996,8 @@ ModelState::LoadModel(
                         value_string, &use_native_calibration_table));
                     keys.push_back(
                         "migraphx_int8_use_native_calibration_table");
-                    values.push_back(std::to_string(
-                        use_native_calibration_table));
+                    values.push_back(
+                        std::to_string(use_native_calibration_table));
                   } else if (param_key == "migraphx_model_cache_dir") {
                     RETURN_IF_ERROR(params.MemberAsString(
                         param_key.c_str(), &model_cache_dir));
@@ -1017,8 +1017,7 @@ ModelState::LoadModel(
                     RETURN_IF_ERROR(params.MemberAsString(
                         param_key.c_str(), &value_string));
                     keys.push_back("migraphx_exhaustive_tune");
-                    values.push_back(
-                        value_string == "true" ? "1" : "0");
+                    values.push_back(value_string == "true" ? "1" : "0");
                   } else if (param_key == "compile_batches") {
                     // Plugin-only knob: comma-separated list of batch sizes to
                     // pre-compile (e.g. "1,2,4,8,16,32").
@@ -1040,8 +1039,9 @@ ModelState::LoadModel(
                     values.push_back(value_string == "true" ? "1" : "0");
                   } else if (param_key == "precompile_at_load") {
                     // Plugin-only knob: compile missing MXR programs at session
-                    // create (after preload). When false, compilation is deferred
-                    // to the first Compute() for each missing batch bucket.
+                    // create (after preload). When false, compilation is
+                    // deferred to the first Compute() for each missing batch
+                    // bucket.
                     RETURN_IF_ERROR(params.MemberAsString(
                         param_key.c_str(), &value_string));
                     keys.push_back("precompile_at_load");
@@ -1062,12 +1062,12 @@ ModelState::LoadModel(
               // the stream instead of creating its own. The V2 append is
               // string-only, so the handle is passed as a decimal pointer
               // address; the plugin parses it back to the hipStream_t (matching
-              // the classic built-in EP's user_compute_stream). A non-null handle
-              // implies has_user_compute_stream on the plugin side.
+              // the classic built-in EP's user_compute_stream). A non-null
+              // handle implies has_user_compute_stream on the plugin side.
               if (stream != nullptr) {
                 keys.push_back("user_compute_stream");
-                values.push_back(std::to_string(
-                    reinterpret_cast<uintptr_t>(stream)));
+                values.push_back(
+                    std::to_string(reinterpret_cast<uintptr_t>(stream)));
                 keys.push_back("has_user_compute_stream");
                 values.push_back("1");
               }
@@ -1264,8 +1264,10 @@ ModelState::LoadModel(
       if (model_config_.Find("parameters", &params)) {
         int miopen_conv_exhaustive_search = 0;
         RETURN_IF_ERROR(TryParseModelStringParameter(
-            params, "miopen_conv_exhaustive_search", &miopen_conv_exhaustive_search, 0));
-        rocm_options.miopen_conv_exhaustive_search = miopen_conv_exhaustive_search;
+            params, "miopen_conv_exhaustive_search",
+            &miopen_conv_exhaustive_search, 0));
+        rocm_options.miopen_conv_exhaustive_search =
+            miopen_conv_exhaustive_search;
 
         RETURN_IF_ERROR(TryParseModelStringParameter(
             params, "gpu_mem_limit", &rocm_options.gpu_mem_limit,
@@ -1280,8 +1282,8 @@ ModelState::LoadModel(
             &rocm_options.do_copy_in_default_stream, true));
 
         RETURN_IF_ERROR(TryParseModelStringParameter(
-            params, "tunable_op_enable",
-            &rocm_options.tunable_op_enable, true));
+            params, "tunable_op_enable", &rocm_options.tunable_op_enable,
+            true));
 
         RETURN_IF_ERROR(TryParseModelStringParameter(
             params, "tunable_op_tuning_enable",
@@ -1289,8 +1291,10 @@ ModelState::LoadModel(
 
         int tunable_op_max_tuning_ms = 0;
         RETURN_IF_ERROR(TryParseModelStringParameter(
-            params, "tunable_op_max_tuning_duration_ms", &tunable_op_max_tuning_ms, 0));
-        rocm_options.tunable_op_max_tuning_duration_ms = tunable_op_max_tuning_ms;
+            params, "tunable_op_max_tuning_duration_ms",
+            &tunable_op_max_tuning_ms, 0));
+        rocm_options.tunable_op_max_tuning_duration_ms =
+            tunable_op_max_tuning_ms;
       }
     }
 
@@ -1696,8 +1700,7 @@ class ModelInstanceState : public BackendModelInstance {
   TRITONSERVER_Error* ReadOutputTensors(
       size_t total_batch_size, TRITONBACKEND_Request** requests,
       const uint32_t request_count,
-      std::vector<TRITONBACKEND_Response*>* responses,
-      OrtIoBinding* binding);
+      std::vector<TRITONBACKEND_Response*>* responses, OrtIoBinding* binding);
 
   TRITONSERVER_Error* ReadOutputTensor(
       std::vector<int64_t>& batchn_shape, TRITONSERVER_DataType& dtype,
@@ -1741,10 +1744,9 @@ class ModelInstanceState : public BackendModelInstance {
   void StartBackgroundThreads();
   void CompleteExecution(
       TRITONBACKEND_Request** requests, const uint32_t request_count,
-      std::vector<TRITONBACKEND_Response*>&& responses,
-      size_t total_batch_size, bool all_response_failed,
-      uint64_t exec_start_ns, uint64_t compute_start_ns,
-      uint64_t compute_end_ns, uint64_t exec_end_ns);
+      std::vector<TRITONBACKEND_Response*>&& responses, size_t total_batch_size,
+      bool all_response_failed, uint64_t exec_start_ns,
+      uint64_t compute_start_ns, uint64_t compute_end_ns, uint64_t exec_end_ns);
   void SendAndComplete(ResponseBatch& batch);
   void DispatchCompletion(Completion&& completion);
   void FinishCompletion(Completion& completion);
@@ -1946,7 +1948,7 @@ ModelInstanceState::ModelInstanceState(
         "Cuda", OrtAllocatorType::OrtArenaAllocator, DeviceId(),
         OrtMemTypeDefault, &cuda_allocator_info_));
   }
-#endif //TRITON_ENABLE_GPU
+#endif  // TRITON_ENABLE_GPU
 
 #ifdef TRITON_ENABLE_ROCM
   if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) {
@@ -1954,7 +1956,7 @@ ModelInstanceState::ModelInstanceState(
         "Hip", OrtAllocatorType::OrtArenaAllocator, DeviceId(),
         OrtMemTypeDefault, &cuda_allocator_info_));
   }
-#endif //TRITON_ENABLE_ROCM
+#endif  // TRITON_ENABLE_ROCM
   THROW_IF_BACKEND_INSTANCE_ORT_ERROR(
       ort_api->AllocatorGetInfo(default_allocator_, &cpu_allocator_info_));
 
@@ -2225,9 +2227,9 @@ ModelInstanceState::StartBackgroundThreads()
     for (size_t slot = 0; slot < staging_slots_; ++slot) {
       free_slots_.push_back(slot);
     }
-    runner_q_.Start(
-        1, staging_slots_ /* max_depth */,
-        [this](RunJob& job) { RunPipelined(job); });
+    runner_q_.Start(1, staging_slots_ /* max_depth */, [this](RunJob& job) {
+      RunPipelined(job);
+    });
   }
 
   LOG_MESSAGE(
@@ -2335,8 +2337,8 @@ void
 ModelInstanceState::CompleteExecution(
     TRITONBACKEND_Request** requests, const uint32_t request_count,
     std::vector<TRITONBACKEND_Response*>&& responses, size_t total_batch_size,
-    bool all_response_failed, uint64_t exec_start_ns,
-    uint64_t compute_start_ns, uint64_t compute_end_ns, uint64_t exec_end_ns)
+    bool all_response_failed, uint64_t exec_start_ns, uint64_t compute_start_ns,
+    uint64_t compute_end_ns, uint64_t exec_end_ns)
 {
   ResponseBatch batch;
   Completion& completion = batch.completion;
@@ -2968,7 +2970,8 @@ ModelInstanceState::ProcessRequests(
   // Wait for any in-flight input tensor copies to complete.
 #ifdef TRITON_ENABLE_ROCM
   if (cuda_copy) {
-    static_cast<void>(hipStreamSynchronize(static_cast<hipStream_t>(CudaStream())));
+    static_cast<void>(
+        hipStreamSynchronize(static_cast<hipStream_t>(CudaStream())));
   }
 #endif
 
@@ -3057,8 +3060,7 @@ ModelInstanceState::OrtRun(
     const uint32_t response_count, OrtIoBinding* binding)
 {
   TRITONSERVER_Error* err = nullptr;
-  OrtStatus* status =
-      ort_api->RunWithBinding(session_, runOptions_, binding);
+  OrtStatus* status = ort_api->RunWithBinding(session_, runOptions_, binding);
   if (status != nullptr) {
     OrtErrorCode code = ort_api->GetErrorCode(status);
     std::string msg = std::string(ort_api->GetErrorMessage(status));
@@ -3278,7 +3280,8 @@ ModelInstanceState::SetInputTensorsPersistent(
     const size_t batchn_byte_size = pi.row_bytes * total_batch_size;
 
     // Gather into our buffer rather than one the collector allocates: the
-    // stable data pointer is what lets the OrtValue and binding outlive the run.
+    // stable data pointer is what lets the OrtValue and binding outlive the
+    // run.
     if (!gathered) {
       const char* dst = nullptr;
       size_t dst_bytes = 0;
@@ -3391,8 +3394,7 @@ ModelInstanceState::GatherInputRows(
     TRITONSERVER_MemoryType memory_type = TRITONSERVER_MEMORY_CPU;
     int64_t memory_type_id = 0;
     err = TRITONBACKEND_InputBufferForHostPolicy(
-        input, host_policy, b, &src, &src_bytes, &memory_type,
-        &memory_type_id);
+        input, host_policy, b, &src, &src_bytes, &memory_type, &memory_type_id);
     if (err != nullptr) {
       TRITONSERVER_ErrorDelete(err);
       return false;
@@ -3482,10 +3484,9 @@ ModelInstanceState::BuildOutputPlan(TRITONBACKEND_Request* request)
 
   output_plan_built_ = true;
   LOG_MESSAGE(
-      TRITONSERVER_LOG_INFO,
-      (std::string("output plan built for ") +
-       std::to_string(output_plan_.size()) + " outputs")
-          .c_str());
+      TRITONSERVER_LOG_INFO, (std::string("output plan built for ") +
+                              std::to_string(output_plan_.size()) + " outputs")
+                                 .c_str());
   return nullptr;
 }
 
@@ -3816,7 +3817,8 @@ ModelInstanceState::SetStringInputTensor(
 #ifdef TRITON_ENABLE_ROCM
   // Synchronize to ensure the buffer is ready to be modified
   if (*cuda_copy) {
-    static_cast<void>(hipStreamSynchronize(static_cast<hipStream_t>(CudaStream())));
+    static_cast<void>(
+        hipStreamSynchronize(static_cast<hipStream_t>(CudaStream())));
 
     *cuda_copy = false;
   }

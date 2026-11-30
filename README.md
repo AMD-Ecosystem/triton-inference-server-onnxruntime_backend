@@ -28,10 +28,6 @@
 
 [![License](https://img.shields.io/badge/License-BSD3-lightgrey.svg)](https://opensource.org/licenses/BSD-3-Clause)
 
-> **Note:** This `rocm10.1.0_r25.12` branch targets ROCm 10.1.0 for Triton
-> release r25.12, using MIGraphX as the GPU execution provider via an
-> out-of-tree plugin EP (`onnxruntime-ep-amdgpu`).
-
 # ONNX Runtime Backend
 
 The Triton backend for the [ONNX

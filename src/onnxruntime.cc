@@ -45,8 +45,17 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
 #include <mutex>
+#include <numeric>
+#include <string>
+#include <thread>
 #include <vector>
 
 #ifdef TRITON_ENABLE_ROCM
@@ -83,6 +92,155 @@ namespace triton { namespace backend { namespace onnxruntime {
 /// Deleter for OrtSession.
 struct SessionDeleter {
   void operator()(OrtSession* f) { OnnxLoader::UnloadSession(f); }
+};
+
+// Bounded queue served by its own worker threads. Push blocks while the queue
+// is full, so a slow consumer applies backpressure instead of growing memory.
+// Stop lets the workers finish everything already queued before they exit.
+template <typename T>
+class WorkQueue {
+ public:
+  ~WorkQueue() { Stop(); }
+
+  void Start(size_t thread_count, size_t max_depth, std::function<void(T&)> fn)
+  {
+    max_depth_ = max_depth;
+    fn_ = std::move(fn);
+    for (size_t i = 0; i < thread_count; ++i) {
+      threads_.emplace_back([this] { Loop(); });
+    }
+  }
+
+  bool Running() const { return !threads_.empty(); }
+
+  void Push(T&& item)
+  {
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      space_cv_.wait(lk, [this] { return q_.size() < max_depth_; });
+      q_.push_back(std::move(item));
+    }
+    cv_.notify_one();
+  }
+
+  void Stop()
+  {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    for (auto& thread : threads_) {
+      thread.join();
+    }
+    threads_.clear();
+  }
+
+ private:
+  void Loop()
+  {
+    for (;;) {
+      T item;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this] { return stop_ || !q_.empty(); });
+        if (q_.empty()) {
+          return;
+        }
+        item = std::move(q_.front());
+        q_.pop_front();
+      }
+      space_cv_.notify_one();
+      fn_(item);
+    }
+  }
+
+  std::function<void(T&)> fn_;
+  std::vector<std::thread> threads_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable space_cv_;
+  std::deque<T> q_;
+  size_t max_depth_{1};
+  bool stop_{false};
+};
+
+// Runs a fixed number of parts per call: part 0 on the calling thread and
+// the rest on persistent workers that sleep between calls, so a call costs
+// one wake-up rather than an allocation or queue push per part.
+class ForkJoin {
+ public:
+  ~ForkJoin() { Stop(); }
+
+  void Start(size_t parts, std::function<void(size_t)> fn)
+  {
+    parts_ = std::max<size_t>(parts, 1);
+    fn_ = std::move(fn);
+    for (size_t part = 1; part < parts_; ++part) {
+      workers_.emplace_back([this, part] { Loop(part); });
+    }
+  }
+
+  void Run()
+  {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      ++generation_;
+      pending_ = parts_ - 1;
+    }
+    cv_.notify_all();
+    fn_(0);
+    std::unique_lock<std::mutex> lk(mu_);
+    done_cv_.wait(lk, [this] { return pending_ == 0; });
+  }
+
+  void Stop()
+  {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    for (auto& worker : workers_) {
+      worker.join();
+    }
+    workers_.clear();
+  }
+
+ private:
+  void Loop(size_t part)
+  {
+    uint64_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return stop_ || generation_ != seen; });
+        if (stop_) {
+          return;
+        }
+        seen = generation_;
+      }
+      fn_(part);
+      bool last;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        last = (--pending_ == 0);
+      }
+      if (last) {
+        done_cv_.notify_one();
+      }
+    }
+  }
+
+  std::function<void(size_t)> fn_;
+  std::vector<std::thread> workers_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  size_t parts_{1};
+  uint64_t generation_{0};
+  size_t pending_{0};
+  bool stop_{false};
 };
 
 // BackendConfiguration
@@ -149,6 +307,10 @@ class ModelState : public BackendModel {
     return model_outputs_;
   }
 
+  // True after a GPU instance appends the MIGraphX plugin EP. Host-pinned
+  // persistent IOBinding is not refreshed by that EP after the first run.
+  bool UsesMIGraphX() const { return uses_migraphx_; }
+
  private:
   ModelState(TRITONBACKEND_Model* triton_model);
   TRITONSERVER_Error* AutoCompleteConfig();
@@ -167,6 +329,7 @@ class ModelState : public BackendModel {
   // is specified both in the output section and state section, it indicates
   // that the backend must return the output state to the client too.
   std::map<std::string, std::pair<int64_t, int64_t>> model_outputs_;
+  bool uses_migraphx_{false};
 };
 
 TRITONSERVER_Error*
@@ -778,8 +941,13 @@ ModelState::LoadModel(
 #endif  // TRITON_ENABLE_ONNXRUNTIME_TENSORRT
 #ifdef TRITON_ENABLE_ONNXRUNTIME_MIGRAPHX
             if (name == kMIGraphXExecutionAccelerator) {
+              uses_migraphx_ = true;
               // Build MIGraphX provider options as string key-value pairs
-              // so the stream pointer can be passed via the ProviderOptions map.
+              // so the stream pointer can be passed via the ProviderOptions
+              // map. This instance's HIP stream is passed as
+              // "user_compute_stream" so the plugin adopts it instead of
+              // creating its own, unifying Triton's I/O copies and the model's
+              // compute onto one stream.
               std::vector<std::string> keys, values;
               std::string int8_calibration_table_name;
               std::string model_cache_dir;
@@ -828,8 +996,8 @@ ModelState::LoadModel(
                         value_string, &use_native_calibration_table));
                     keys.push_back(
                         "migraphx_int8_use_native_calibration_table");
-                    values.push_back(std::to_string(
-                        use_native_calibration_table));
+                    values.push_back(
+                        std::to_string(use_native_calibration_table));
                   } else if (param_key == "migraphx_model_cache_dir") {
                     RETURN_IF_ERROR(params.MemberAsString(
                         param_key.c_str(), &model_cache_dir));
@@ -849,8 +1017,35 @@ ModelState::LoadModel(
                     RETURN_IF_ERROR(params.MemberAsString(
                         param_key.c_str(), &value_string));
                     keys.push_back("migraphx_exhaustive_tune");
-                    values.push_back(
-                        value_string == "true" ? "1" : "0");
+                    values.push_back(value_string == "true" ? "1" : "0");
+                  } else if (param_key == "compile_batches") {
+                    // Plugin-only knob: comma-separated list of batch sizes to
+                    // pre-compile (e.g. "1,2,4,8,16,32").
+                    RETURN_IF_ERROR(params.MemberAsString(
+                        param_key.c_str(), &value_string));
+                    keys.push_back("compile_batches");
+                    values.push_back(value_string);
+                  } else if (param_key == "hip_graph_enable") {
+                    // Plugin-only knob: enable hipGraph capture/replay.
+                    RETURN_IF_ERROR(params.MemberAsString(
+                        param_key.c_str(), &value_string));
+                    keys.push_back("hip_graph_enable");
+                    values.push_back(value_string == "true" ? "1" : "0");
+                  } else if (param_key == "coalesce_io") {
+                    // Plugin-only knob: coalesce I/O staging buffers.
+                    RETURN_IF_ERROR(params.MemberAsString(
+                        param_key.c_str(), &value_string));
+                    keys.push_back("coalesce_io");
+                    values.push_back(value_string == "true" ? "1" : "0");
+                  } else if (param_key == "precompile_at_load") {
+                    // Plugin-only knob: compile missing MXR programs at session
+                    // create (after preload). When false, compilation is
+                    // deferred to the first Compute() for each missing batch
+                    // bucket.
+                    RETURN_IF_ERROR(params.MemberAsString(
+                        param_key.c_str(), &value_string));
+                    keys.push_back("precompile_at_load");
+                    values.push_back(value_string == "true" ? "1" : "0");
                   } else {
                     return TRITONSERVER_ErrorNew(
                         TRITONSERVER_ERROR_INVALID_ARG,
@@ -861,6 +1056,20 @@ ModelState::LoadModel(
                             .c_str());
                   }
                 }
+              }
+
+              // Hand this instance's compute stream to the plugin so it adopts
+              // the stream instead of creating its own. The V2 append is
+              // string-only, so the handle is passed as a decimal pointer
+              // address; the plugin parses it back to the hipStream_t (matching
+              // the classic built-in EP's user_compute_stream). A non-null
+              // handle implies has_user_compute_stream on the plugin side.
+              if (stream != nullptr) {
+                keys.push_back("user_compute_stream");
+                values.push_back(
+                    std::to_string(reinterpret_cast<uintptr_t>(stream)));
+                keys.push_back("has_user_compute_stream");
+                values.push_back("1");
               }
 
               RETURN_IF_ERROR(OnnxLoader::AppendMIGraphXExecutionProvider(
@@ -1055,8 +1264,10 @@ ModelState::LoadModel(
       if (model_config_.Find("parameters", &params)) {
         int miopen_conv_exhaustive_search = 0;
         RETURN_IF_ERROR(TryParseModelStringParameter(
-            params, "miopen_conv_exhaustive_search", &miopen_conv_exhaustive_search, 0));
-        rocm_options.miopen_conv_exhaustive_search = miopen_conv_exhaustive_search;
+            params, "miopen_conv_exhaustive_search",
+            &miopen_conv_exhaustive_search, 0));
+        rocm_options.miopen_conv_exhaustive_search =
+            miopen_conv_exhaustive_search;
 
         RETURN_IF_ERROR(TryParseModelStringParameter(
             params, "gpu_mem_limit", &rocm_options.gpu_mem_limit,
@@ -1071,8 +1282,8 @@ ModelState::LoadModel(
             &rocm_options.do_copy_in_default_stream, true));
 
         RETURN_IF_ERROR(TryParseModelStringParameter(
-            params, "tunable_op_enable",
-            &rocm_options.tunable_op_enable, true));
+            params, "tunable_op_enable", &rocm_options.tunable_op_enable,
+            true));
 
         RETURN_IF_ERROR(TryParseModelStringParameter(
             params, "tunable_op_tuning_enable",
@@ -1080,8 +1291,10 @@ ModelState::LoadModel(
 
         int tunable_op_max_tuning_ms = 0;
         RETURN_IF_ERROR(TryParseModelStringParameter(
-            params, "tunable_op_max_tuning_duration_ms", &tunable_op_max_tuning_ms, 0));
-        rocm_options.tunable_op_max_tuning_duration_ms = tunable_op_max_tuning_ms;
+            params, "tunable_op_max_tuning_duration_ms",
+            &tunable_op_max_tuning_ms, 0));
+        rocm_options.tunable_op_max_tuning_duration_ms =
+            tunable_op_max_tuning_ms;
       }
     }
 
@@ -1446,7 +1659,7 @@ class ModelInstanceState : public BackendModelInstance {
   ModelInstanceState(
       ModelState* model_state,
       TRITONBACKEND_ModelInstance* triton_model_instance);
-  void ReleaseOrtRunResources();
+  void ReleaseOrtRunResources(OrtIoBinding* binding);
   TRITONSERVER_Error* ValidateBooleanSequenceControl(
       triton::common::TritonJson::Value& sequence_batching,
       const std::string& control_kind, bool required, bool* have_control);
@@ -1457,13 +1670,23 @@ class ModelInstanceState : public BackendModelInstance {
   TRITONSERVER_Error* ValidateOutputs();
   TRITONSERVER_Error* OrtRun(
       std::vector<TRITONBACKEND_Response*>* responses,
-      const uint32_t response_count);
+      const uint32_t response_count, OrtIoBinding* binding);
   TRITONSERVER_Error* SetInputTensors(
       size_t total_batch_size, TRITONBACKEND_Request** requests,
       const uint32_t request_count,
       std::vector<TRITONBACKEND_Response*>* responses,
       BackendInputCollector* collector, std::vector<const char*>* input_names,
-      bool* cuda_copy);
+      bool* cuda_copy, size_t slot, OrtIoBinding** binding);
+  TRITONSERVER_Error* InitPersistentInputBinding();
+  TRITONSERVER_Error* SetInputTensorsPersistent(
+      size_t total_batch_size, TRITONBACKEND_Request** requests,
+      const uint32_t request_count, BackendInputCollector* collector,
+      std::vector<const char*>* input_names, bool* cuda_copy, size_t slot,
+      OrtIoBinding** binding);
+  bool GatherPersistentInputsDirect(
+      TRITONBACKEND_Request** requests, const uint32_t request_count,
+      size_t total_batch_size, size_t slot);
+  TRITONSERVER_Error* BuildOutputPlan(TRITONBACKEND_Request* request);
   TRITONSERVER_Error* SetStringInputTensor(
       TRITONBACKEND_Request** requests, const uint32_t request_count,
       std::vector<TRITONBACKEND_Response*>* responses, const char* input_name,
@@ -1477,7 +1700,7 @@ class ModelInstanceState : public BackendModelInstance {
   TRITONSERVER_Error* ReadOutputTensors(
       size_t total_batch_size, TRITONBACKEND_Request** requests,
       const uint32_t request_count,
-      std::vector<TRITONBACKEND_Response*>* responses);
+      std::vector<TRITONBACKEND_Response*>* responses, OrtIoBinding* binding);
 
   TRITONSERVER_Error* ReadOutputTensor(
       std::vector<int64_t>& batchn_shape, TRITONSERVER_DataType& dtype,
@@ -1500,7 +1723,45 @@ class ModelInstanceState : public BackendModelInstance {
       const uint32_t request_count,
       std::vector<TRITONBACKEND_Response*>* responses, bool state);
 
+  // Per-request statistics and release for one execution. Triton's request
+  // array is only valid during Execute, so the request pointers are copied.
+  struct Completion {
+    std::vector<TRITONBACKEND_Request*> requests;
+    std::vector<uint8_t> success;
+    size_t total_batch_size{0};
+    bool batch_ok{false};
+    uint64_t exec_start_ns{0};
+    uint64_t compute_start_ns{0};
+    uint64_t compute_end_ns{0};
+    uint64_t exec_end_ns{0};
+  };
+  // An execution's responses plus the completion that must follow them.
+  struct ResponseBatch {
+    std::vector<TRITONBACKEND_Response*> responses;
+    Completion completion;
+  };
+  TRITONSERVER_Error* ReadThreadingParameters();
+  void StartBackgroundThreads();
+  void CompleteExecution(
+      TRITONBACKEND_Request** requests, const uint32_t request_count,
+      std::vector<TRITONBACKEND_Response*>&& responses, size_t total_batch_size,
+      bool all_response_failed, uint64_t exec_start_ns,
+      uint64_t compute_start_ns, uint64_t compute_end_ns, uint64_t exec_end_ns);
+  void SendAndComplete(ResponseBatch& batch);
+  void DispatchCompletion(Completion&& completion);
+  void FinishCompletion(Completion& completion);
+
   ModelState* model_state_;
+
+  // Background threads, all off by default. With 'completion_threads' set,
+  // statistics and request release run on that many workers instead of the
+  // instance thread. With 'async_response_send' set, one sender thread sends
+  // the responses, in execution order, and then hands the batch on for
+  // completion.
+  int completion_thread_count_{0};
+  int async_response_send_{0};
+  WorkQueue<Completion> completion_q_;
+  WorkQueue<ResponseBatch> response_q_;
 
   // The full path to the ONNX model file.
   std::string model_path_;
@@ -1511,11 +1772,11 @@ class ModelInstanceState : public BackendModelInstance {
   OrtAllocator* default_allocator_;
   OrtMemoryInfo* cuda_allocator_info_;
   const OrtMemoryInfo* cpu_allocator_info_;
-  OrtIoBinding* io_binding_;
+  // Binding for models that don't use persistent input binding. The binding
+  // for a run is passed explicitly: either this one or a
+  // 'persistent_bindings_' entry.
+  OrtIoBinding* transient_binding_{nullptr};
   OrtRunOptions* runOptions_;
-  // map of output name -> bound mem type and id
-  std::unordered_map<std::string, std::pair<TRITONSERVER_MemoryType, int64_t>>
-      output_device_info_;
   // map of output name -> tensor info
   OnnxTensorInfoMap output_tensor_infos_;
 
@@ -1524,6 +1785,120 @@ class ModelInstanceState : public BackendModelInstance {
 
   // A map from scalar output tensors to the dimension specified in model config
   std::unordered_map<std::string, std::vector<int64_t>> scalar_outputs_;
+
+  // Persistent input binding. Eligible models gather into instance-owned
+  // buffers and keep their OrtValues and IoBinding alive across runs, so the
+  // steady-state cost of an input is one collector gather and nothing else.
+  // Everything the per-run loop needs for one input, resolved at load and
+  // never modified afterwards, so 'name.c_str()' stays valid for ORT.
+  // Each staging slot is a separate buffer, so one batch can be gathered
+  // while another is still being read by the GPU. CPU / non-MIGraphX GPU
+  // models stage in pinned host memory. MIGraphX GPU models stage on the
+  // device: the plugin EP's HIP graphs do not re-copy from a host-pinned
+  // OrtValue after the first RunWithBinding.
+  struct StagingSlot {
+    BackendMemory* memory{nullptr};
+    char* base{nullptr};
+    TRITONSERVER_MemoryType memory_type{TRITONSERVER_MEMORY_CPU};
+    int64_t memory_type_id{0};
+  };
+  struct PersistentInput {
+    std::string name;
+    std::vector<int64_t> dims;
+    ONNXTensorElementDataType type{ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED};
+    size_t row_bytes{0};
+    std::vector<StagingSlot> slots;
+  };
+
+  // The OrtValue shape bakes in the batch dimension, so a binding is only
+  // reusable for the batch size it was built at.
+  struct PersistentBinding {
+    OrtIoBinding* binding{nullptr};
+    std::vector<OrtValue*> input_tensors;
+  };
+
+  bool use_persistent_input_binding_{false};
+  // 1 (default) enables persistent binding for eligible models. 0 disables it
+  // and uses a new OrtIoBinding every run. MIGraphX GPU instances still enable
+  // persistent binding when this is 1, but stage on the device (see
+  // persistent_on_device_).
+  int persistent_input_binding_{1};
+  bool persistent_on_device_{false};
+  std::vector<PersistentInput> persistent_inputs_;
+  // One map per staging slot, keyed by batch size: each slot's OrtValues
+  // wrap that slot's own buffers.
+  size_t staging_slots_{1};
+  std::vector<std::unordered_map<size_t, PersistentBinding>>
+      persistent_bindings_;
+
+  // With 'pipeline_depth' set, Execute gathers into a free staging slot,
+  // binds outputs and hands the batch to a runner thread, so the next batch
+  // can be gathered while this one runs. There are pipeline_depth + 1 slots.
+  // The runner alone touches ORT output state for a pipelined batch.
+  struct RunJob {
+    size_t slot{0};
+    OrtIoBinding* binding{nullptr};
+    size_t total_batch_size{0};
+    bool all_response_failed{false};
+    uint64_t exec_start_ns{0};
+    std::vector<TRITONBACKEND_Request*> requests;
+    std::vector<TRITONBACKEND_Response*> responses;
+  };
+  size_t AcquireSlot();
+  void WaitForFreeSlot();
+  void ReleaseSlot(size_t slot);
+  void RunPipelined(RunJob& job);
+  int pipeline_depth_{0};
+  bool pipeline_{false};
+  std::mutex slot_mu_;
+  std::condition_variable slot_cv_;
+  std::vector<size_t> free_slots_;
+  WorkQueue<RunJob> runner_q_;
+
+  // With 'direct_input_gather' set, persistent inputs are copied straight
+  // from the request buffers instead of through BackendInputCollector. Any
+  // case the direct path can't handle sends the whole execution back to the
+  // collector, which rewrites every staging row.
+  int direct_input_gather_{0};
+  bool direct_gather_warned_{false};
+  bool GatherInputRows(
+      const PersistentInput& pi, TRITONBACKEND_Request* request, char* base,
+      size_t capacity, size_t* offset);
+
+  // With 'gather_threads' > 1 the direct gather is split across threads.
+  // Each part owns a fixed set of inputs, assigned at load to balance bytes
+  // per row, and writes only those inputs' staging buffers and its own
+  // result flag, so the parts share no mutable state.
+  bool GatherPersistentInputs(size_t part);
+  int gather_thread_count_{1};
+  std::vector<std::vector<size_t>> gather_parts_;
+  std::vector<uint8_t> gather_part_ok_;
+  TRITONBACKEND_Request** gather_requests_{nullptr};
+  uint32_t gather_request_count_{0};
+  size_t gather_total_batch_size_{0};
+  size_t gather_slot_{0};
+  ForkJoin gather_fj_;
+
+  // Per-output metadata resolved once, so the per-run loops do no name
+  // hashing and no repeated device-preference queries.
+  struct OutputPlan {
+    const std::string* name{nullptr};
+    const char* name_cstr{nullptr};
+    TRITONSERVER_MemoryType memory_type{TRITONSERVER_MEMORY_CPU};
+    int64_t memory_type_id{0};
+    const OrtMemoryInfo* allocator_info{nullptr};
+    const BatchOutput* batch_output{nullptr};
+    int64_t tensor_index{-1};
+    int64_t state_index{-1};
+    const std::vector<int64_t>* scalar_dims{nullptr};
+  };
+  std::vector<OutputPlan> output_plan_;
+  bool output_plan_built_{false};
+
+  // Reused across outputs and runs in ReadOutputTensors.
+  std::vector<int64_t> output_shape_scratch_;
+  std::vector<std::vector<char>> output_string_scratch_;
+  std::vector<size_t> output_offsets_scratch_;
 
   // Onnx Runtime variables that will be reset and used for every run
   // on this instance.
@@ -1561,7 +1936,7 @@ ModelInstanceState::ModelInstanceState(
     : BackendModelInstance(model_state, triton_model_instance),
       model_state_(model_state), session_(nullptr), default_allocator_(nullptr),
       cuda_allocator_info_(nullptr), cpu_allocator_info_(nullptr),
-      io_binding_(nullptr), output_buffer_(nullptr)
+      output_buffer_(nullptr)
 {
   THROW_IF_BACKEND_INSTANCE_ERROR(model_state->LoadModel(
       ArtifactFilename(), Kind(), DeviceId(), &model_path_, &session_,
@@ -1573,7 +1948,7 @@ ModelInstanceState::ModelInstanceState(
         "Cuda", OrtAllocatorType::OrtArenaAllocator, DeviceId(),
         OrtMemTypeDefault, &cuda_allocator_info_));
   }
-#endif //TRITON_ENABLE_GPU
+#endif  // TRITON_ENABLE_GPU
 
 #ifdef TRITON_ENABLE_ROCM
   if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) {
@@ -1581,12 +1956,12 @@ ModelInstanceState::ModelInstanceState(
         "Hip", OrtAllocatorType::OrtArenaAllocator, DeviceId(),
         OrtMemTypeDefault, &cuda_allocator_info_));
   }
-#endif //TRITON_ENABLE_ROCM
+#endif  // TRITON_ENABLE_ROCM
   THROW_IF_BACKEND_INSTANCE_ORT_ERROR(
       ort_api->AllocatorGetInfo(default_allocator_, &cpu_allocator_info_));
 
   THROW_IF_BACKEND_INSTANCE_ORT_ERROR(
-      ort_api->CreateIoBinding(session_, &io_binding_));
+      ort_api->CreateIoBinding(session_, &transient_binding_));
 
   THROW_IF_BACKEND_INSTANCE_ORT_ERROR(ort_api->CreateRunOptions(&runOptions_));
 
@@ -1677,13 +2052,39 @@ ModelInstanceState::ModelInstanceState(
 
   THROW_IF_BACKEND_INSTANCE_ERROR(ValidateInputs(expected_input_cnt));
   THROW_IF_BACKEND_INSTANCE_ERROR(ValidateOutputs());
+  THROW_IF_BACKEND_INSTANCE_ERROR(ReadThreadingParameters());
+  THROW_IF_BACKEND_INSTANCE_ERROR(InitPersistentInputBinding());
+  StartBackgroundThreads();
 }
 
 ModelInstanceState::~ModelInstanceState()
 {
-  ReleaseOrtRunResources();
+  // Workers drain their queues before exiting, so every queued request is
+  // still run, sent, reported and released. Each stage feeds the next, so
+  // they stop in pipeline order.
+  runner_q_.Stop();
+  response_q_.Stop();
+  completion_q_.Stop();
+  gather_fj_.Stop();
+
+  ReleaseOrtRunResources(transient_binding_);
   ort_api->ReleaseRunOptions(runOptions_);
-  ort_api->ReleaseIoBinding(io_binding_);
+  for (auto& slot_bindings : persistent_bindings_) {
+    for (auto& binding_pair : slot_bindings) {
+      for (auto* tensor : binding_pair.second.input_tensors) {
+        if (tensor != nullptr) {
+          ort_api->ReleaseValue(tensor);
+        }
+      }
+      ort_api->ReleaseIoBinding(binding_pair.second.binding);
+    }
+  }
+  for (auto& pi : persistent_inputs_) {
+    for (auto& slot : pi.slots) {
+      delete slot.memory;
+    }
+  }
+  ort_api->ReleaseIoBinding(transient_binding_);
   ort_api->ReleaseMemoryInfo(cuda_allocator_info_);
   if (session_ != nullptr) {
     OnnxLoader::UnloadSession(session_);
@@ -1693,18 +2094,21 @@ ModelInstanceState::~ModelInstanceState()
 }
 
 void
-ModelInstanceState::ReleaseOrtRunResources()
+ModelInstanceState::ReleaseOrtRunResources(OrtIoBinding* binding)
 {
-  ort_api->ClearBoundInputs(io_binding_);
-  for (auto& tensor : input_tensors_) {
-    if (tensor != nullptr) {
-      ort_api->ReleaseValue(tensor);
+  // Persistent inputs stay bound to pointer-stable staging across runs.
+  if (!use_persistent_input_binding_) {
+    ort_api->ClearBoundInputs(binding);
+    for (auto& tensor : input_tensors_) {
+      if (tensor != nullptr) {
+        ort_api->ReleaseValue(tensor);
+      }
     }
+    input_tensors_.clear();
   }
-  input_tensors_.clear();
 
-  // first release the Ortvalues
-  ort_api->ClearBoundOutputs(io_binding_);
+  // Outputs are allocated by ORT on every run, so always release them.
+  ort_api->ClearBoundOutputs(binding);
   for (auto& tensor : output_tensors_) {
     if (tensor != nullptr) {
       ort_api->ReleaseValue(tensor);
@@ -1732,6 +2136,289 @@ ModelInstanceState::ReleaseOrtRunResources()
     delete mem;
   }
   input_tensor_memories_.clear();
+}
+
+TRITONSERVER_Error*
+ModelInstanceState::ReadThreadingParameters()
+{
+  triton::common::TritonJson::Value params;
+  if (model_state_->ModelConfig().Find("parameters", &params)) {
+    RETURN_IF_ERROR(TryParseModelStringParameter(
+        params, "completion_threads", &completion_thread_count_, 0));
+    RETURN_IF_ERROR(TryParseModelStringParameter(
+        params, "async_response_send", &async_response_send_, 0));
+    RETURN_IF_ERROR(TryParseModelStringParameter(
+        params, "direct_input_gather", &direct_input_gather_, 0));
+    RETURN_IF_ERROR(TryParseModelStringParameter(
+        params, "pipeline_depth", &pipeline_depth_, 0));
+    RETURN_IF_ERROR(TryParseModelStringParameter(
+        params, "gather_threads", &gather_thread_count_, 1));
+    RETURN_IF_ERROR(TryParseModelStringParameter(
+        params, "persistent_input_binding", &persistent_input_binding_, 1));
+  }
+  RETURN_ERROR_IF_TRUE(
+      completion_thread_count_ < 0, TRITONSERVER_ERROR_INVALID_ARG,
+      std::string("completion_threads must be >= 0"));
+  RETURN_ERROR_IF_TRUE(
+      gather_thread_count_ < 0, TRITONSERVER_ERROR_INVALID_ARG,
+      std::string("gather_threads must be >= 0"));
+  RETURN_ERROR_IF_TRUE(
+      pipeline_depth_ < 0, TRITONSERVER_ERROR_INVALID_ARG,
+      std::string("pipeline_depth must be >= 0"));
+  pipeline_depth_ = std::min(pipeline_depth_, 4);
+  // Read before InitPersistentInputBinding, which allocates the slots.
+  staging_slots_ = static_cast<size_t>(pipeline_depth_) + 1;
+  return nullptr;
+}
+
+void
+ModelInstanceState::StartBackgroundThreads()
+{
+  if (completion_thread_count_ > 0) {
+    completion_q_.Start(
+        completion_thread_count_, 4 /* max_depth */,
+        [this](Completion& completion) { FinishCompletion(completion); });
+  }
+  // Exactly one sender, so responses leave in the order the batches ran.
+  if (async_response_send_ != 0) {
+    response_q_.Start(1, 4 /* max_depth */, [this](ResponseBatch& batch) {
+      SendAndComplete(batch);
+    });
+  }
+  if (!use_persistent_input_binding_) {
+    direct_input_gather_ = 0;
+    pipeline_depth_ = 0;
+  }
+  // Direct gather is a host memcpy into the staging buffer. Device staging
+  // (MIGraphX) must go through the collector so the copy is an H2D.
+  if (persistent_on_device_ && direct_input_gather_ != 0) {
+    LOG_MESSAGE(
+        TRITONSERVER_LOG_WARN,
+        (std::string("direct_input_gather is ignored for '") + Name() +
+         "'; MIGraphX persistent inputs are staged on the GPU")
+            .c_str());
+    direct_input_gather_ = 0;
+  }
+  if (direct_input_gather_ != 0) {
+    const size_t parts = std::max<size_t>(
+        1, std::min<size_t>(gather_thread_count_, persistent_inputs_.size()));
+    gather_thread_count_ = static_cast<int>(parts);
+
+    // Largest rows first, dealt round-robin, balances both the input count
+    // and the bytes each part copies.
+    std::vector<size_t> order(persistent_inputs_.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [this](size_t a, size_t b) {
+      return persistent_inputs_[a].row_bytes > persistent_inputs_[b].row_bytes;
+    });
+    gather_parts_.assign(parts, {});
+    for (size_t k = 0; k < order.size(); ++k) {
+      gather_parts_[k % parts].push_back(order[k]);
+    }
+    gather_part_ok_.assign(parts, 0);
+    gather_fj_.Start(parts, [this](size_t part) {
+      gather_part_ok_[part] = GatherPersistentInputs(part);
+    });
+  } else {
+    gather_thread_count_ = 1;
+  }
+  pipeline_ = (pipeline_depth_ > 0);
+  if (pipeline_) {
+    for (size_t slot = 0; slot < staging_slots_; ++slot) {
+      free_slots_.push_back(slot);
+    }
+    runner_q_.Start(1, staging_slots_ /* max_depth */, [this](RunJob& job) {
+      RunPipelined(job);
+    });
+  }
+
+  LOG_MESSAGE(
+      TRITONSERVER_LOG_INFO,
+      (std::string("completion threads: ") +
+       std::to_string(completion_thread_count_) +
+       ", async response send: " + (response_q_.Running() ? "on" : "off") +
+       ", direct input gather: " + (direct_input_gather_ ? "on" : "off") +
+       ", gather threads: " + std::to_string(gather_thread_count_) +
+       ", pipeline depth: " + std::to_string(pipeline_depth_))
+          .c_str());
+}
+
+size_t
+ModelInstanceState::AcquireSlot()
+{
+  std::unique_lock<std::mutex> lk(slot_mu_);
+  slot_cv_.wait(lk, [this] { return !free_slots_.empty(); });
+  const size_t slot = free_slots_.back();
+  free_slots_.pop_back();
+  return slot;
+}
+
+void
+ModelInstanceState::WaitForFreeSlot()
+{
+  std::unique_lock<std::mutex> lk(slot_mu_);
+  slot_cv_.wait(lk, [this] { return !free_slots_.empty(); });
+}
+
+void
+ModelInstanceState::ReleaseSlot(size_t slot)
+{
+  {
+    std::lock_guard<std::mutex> lk(slot_mu_);
+    free_slots_.push_back(slot);
+  }
+  slot_cv_.notify_one();
+}
+
+void
+ModelInstanceState::RunPipelined(RunJob& job)
+{
+  // The current device is per thread, and this thread isn't Triton's.
+#ifdef TRITON_ENABLE_GPU
+  if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) {
+    static_cast<void>(cudaSetDevice(DeviceId()));
+  }
+#endif  // TRITON_ENABLE_GPU
+#ifdef TRITON_ENABLE_ROCM
+  if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) {
+    static_cast<void>(hipSetDevice(DeviceId()));
+  }
+#endif  // TRITON_ENABLE_ROCM
+
+  const uint32_t request_count = static_cast<uint32_t>(job.requests.size());
+
+  uint64_t compute_start_ns = 0;
+  SET_TIMESTAMP(compute_start_ns);
+
+  if (!job.all_response_failed) {
+    RESPOND_ALL_AND_SET_TRUE_IF_ERROR(
+        job.responses, request_count, job.all_response_failed,
+        OrtRun(&job.responses, request_count, job.binding));
+  }
+
+  uint64_t compute_end_ns = 0;
+  SET_TIMESTAMP(compute_end_ns);
+
+  if (!job.all_response_failed) {
+    RESPOND_ALL_AND_SET_TRUE_IF_ERROR(
+        job.responses, request_count, job.all_response_failed,
+        ReadOutputTensors(
+            job.total_batch_size, job.requests.data(), request_count,
+            &job.responses, job.binding));
+  }
+
+  ReleaseOrtRunResources(job.binding);
+
+  // The GPU may still be reading this slot's pinned inputs if nothing
+  // above waited on the stream; it must be done before the slot is reused.
+#ifdef TRITON_ENABLE_GPU
+  if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) {
+    cudaStreamSynchronize(CudaStream());
+  }
+#endif  // TRITON_ENABLE_GPU
+#ifdef TRITON_ENABLE_ROCM
+  if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) {
+    static_cast<void>(
+        hipStreamSynchronize(static_cast<hipStream_t>(CudaStream())));
+  }
+#endif  // TRITON_ENABLE_ROCM
+  ReleaseSlot(job.slot);
+
+  uint64_t exec_end_ns = 0;
+  SET_TIMESTAMP(exec_end_ns);
+
+  CompleteExecution(
+      job.requests.data(), request_count, std::move(job.responses),
+      job.total_batch_size, job.all_response_failed, job.exec_start_ns,
+      compute_start_ns, compute_end_ns, exec_end_ns);
+}
+
+void
+ModelInstanceState::CompleteExecution(
+    TRITONBACKEND_Request** requests, const uint32_t request_count,
+    std::vector<TRITONBACKEND_Response*>&& responses, size_t total_batch_size,
+    bool all_response_failed, uint64_t exec_start_ns, uint64_t compute_start_ns,
+    uint64_t compute_end_ns, uint64_t exec_end_ns)
+{
+  ResponseBatch batch;
+  Completion& completion = batch.completion;
+  completion.requests.assign(requests, requests + request_count);
+  completion.success.reserve(request_count);
+  for (auto* response : responses) {
+    completion.success.push_back(response != nullptr);
+  }
+  completion.total_batch_size = total_batch_size;
+  completion.batch_ok = !all_response_failed;
+  completion.exec_start_ns = exec_start_ns;
+  completion.compute_start_ns = compute_start_ns;
+  completion.compute_end_ns = compute_end_ns;
+  completion.exec_end_ns = exec_end_ns;
+  batch.responses = std::move(responses);
+
+  // ReadOutputTensors has already copied every output into the response
+  // buffers and synchronized, so the responses no longer depend on any
+  // per-run state and can be sent from another thread.
+  if (response_q_.Running()) {
+    response_q_.Push(std::move(batch));
+  } else {
+    SendAndComplete(batch);
+  }
+}
+
+void
+ModelInstanceState::SendAndComplete(ResponseBatch& batch)
+{
+  // Send all the responses that haven't already been sent because of
+  // an earlier error. The success flags were captured beforehand, so the
+  // completion still knows which requests succeeded.
+  for (auto& response : batch.responses) {
+    if (response != nullptr) {
+      LOG_IF_ERROR(
+          TRITONBACKEND_ResponseSend(
+              response, TRITONSERVER_RESPONSE_COMPLETE_FINAL, nullptr),
+          "failed to send onnxruntime backend response");
+    }
+  }
+  DispatchCompletion(std::move(batch.completion));
+}
+
+void
+ModelInstanceState::DispatchCompletion(Completion&& completion)
+{
+  if (completion_q_.Running()) {
+    completion_q_.Push(std::move(completion));
+  } else {
+    FinishCompletion(completion);
+  }
+}
+
+void
+ModelInstanceState::FinishCompletion(Completion& completion)
+{
+  for (size_t r = 0; r < completion.requests.size(); ++r) {
+    LOG_IF_ERROR(
+        TRITONBACKEND_ModelInstanceReportStatistics(
+            TritonModelInstance(), completion.requests[r],
+            completion.success[r] != 0, completion.exec_start_ns,
+            completion.compute_start_ns, completion.compute_end_ns,
+            completion.exec_end_ns),
+        "failed reporting request statistics");
+
+    LOG_IF_ERROR(
+        TRITONBACKEND_RequestRelease(
+            completion.requests[r], TRITONSERVER_REQUEST_RELEASE_ALL),
+        "failed releasing request");
+  }
+
+  if (completion.batch_ok) {
+    // Report the entire batch statistics.
+    LOG_IF_ERROR(
+        TRITONBACKEND_ModelInstanceReportBatchStatistics(
+            TritonModelInstance(), completion.total_batch_size,
+            completion.exec_start_ns, completion.compute_start_ns,
+            completion.compute_end_ns, completion.exec_end_ns),
+        "failed reporting batch request statistics");
+  }
 }
 
 TRITONSERVER_Error*
@@ -2227,17 +2914,23 @@ ModelInstanceState::ProcessRequests(
 
   // Use scoped class to clean up ORT tensors and other resources that
   // need to persist until ORT run completes.
+  OrtIoBinding* binding = transient_binding_;
   struct ScopedCleanup {
-    ScopedCleanup(ModelInstanceState* ctx) : ctx_(ctx) {}
+    ScopedCleanup(ModelInstanceState* ctx, OrtIoBinding** binding)
+        : ctx_(ctx), binding_(binding)
+    {
+    }
     ~ScopedCleanup()
     {
       if (ctx_ != nullptr) {
-        ctx_->ReleaseOrtRunResources();
+        ctx_->ReleaseOrtRunResources(*binding_);
       }
     }
     ModelInstanceState* ctx_;
-  } io_tensor_wrapper(this);
+    OrtIoBinding** binding_;
+  } io_tensor_wrapper(this, &binding);
 
+  const size_t slot = pipeline_ ? AcquireSlot() : 0;
   std::vector<const char*> input_names;
   bool cuda_copy = false;
   BackendInputCollector collector(
@@ -2248,82 +2941,22 @@ ModelInstanceState::ProcessRequests(
       responses, request_count, all_response_failed,
       SetInputTensors(
           total_batch_size, requests, request_count, &responses, &collector,
-          &input_names, &cuda_copy));
+          &input_names, &cuda_copy, slot, &binding));
+
+  if (!all_response_failed && !output_plan_built_) {
+    RESPOND_ALL_AND_SET_TRUE_IF_ERROR(
+        responses, request_count, all_response_failed,
+        BuildOutputPlan(requests[0]));
+  }
 
   if (!all_response_failed) {
-    // Set preferred memory type and id. This will be used while querying
-    // memory type to be used for output buffer.
-    TRITONSERVER_MemoryType preferred_memory_type = TRITONSERVER_MEMORY_CPU;
-    int64_t preferred_memory_type_id = 0;
-    if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) {
-      preferred_memory_type = TRITONSERVER_MEMORY_GPU;
-      preferred_memory_type_id = DeviceId();
-    }
-
-    // Request to retrieve all model outputs. 'output_names' and
-    // 'output_tensors_' are parallel vectors and so must be kept in
-    // sync. [TODO] should collect only the outputs needed by some
-    // request.
-    for (auto& output_name : StateForModel()->ModelOutputs()) {
-      output_tensors_.emplace_back(nullptr);
-
-      TRITONSERVER_MemoryType memory_type = TRITONSERVER_MEMORY_CPU;
-      int64_t memory_type_id = 0;
-
-      // Get data type for this output. If this is a string then
-      // use CPU for binding output otherwise, query the preferred location
-      // for this output and bind accordingly. In case of any errors we
-      // fallback to binding the output to CPU.
-      auto iit = output_tensor_infos_.find(output_name.first);
-      if (iit == output_tensor_infos_.end()) {
-        LOG_MESSAGE(
-            TRITONSERVER_LOG_VERBOSE,
-            (std::string(
-                 "Error while retrieving output data type. Using cpu "
-                 "as preferred location for output: " +
-                 output_name.first)
-                 .c_str()));
-      } else if (iit->second.type_ != ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING) {
-        // Query the memory type of destination output buffer. Bind the
-        // output to this destination memory type. The destination memory type
-        // for an output for all requests should be same. So use any request
-        // for this query.
-        memory_type = preferred_memory_type;
-        memory_type_id = preferred_memory_type_id;
-        auto err = TRITONBACKEND_RequestOutputBufferProperties(
-            requests[0], output_name.first.c_str(), /*byte_size*/ nullptr,
-            &memory_type, &memory_type_id);
-
-        if (err != nullptr) {
-          LOG_MESSAGE(
-              TRITONSERVER_LOG_VERBOSE,
-              (std::string(
-                   "Output Properties Unavailable. Using cpu as "
-                   "preferred location for output: " +
-                   output_name.first +
-                   " Error: " + TRITONSERVER_ErrorMessage(err))
-                   .c_str()));
-          memory_type = TRITONSERVER_MEMORY_CPU;
-          memory_type_id = 0;
-        }
-      }
-
-      // If the cuda allocator is not set, bind the output to CPU.
-      if (cuda_allocator_info_ == nullptr) {
-        memory_type = TRITONSERVER_MEMORY_CPU;
-        memory_type_id = 0;
-      }
-
-      // finally save the derived mem type and device id as we need it for
-      // reading the outputs.
-      output_device_info_[output_name.first] = {memory_type, memory_type_id};
-
+    // Rebinding to a device resets the bound value, so ORT allocates fresh
+    // outputs rather than treating last run's as pre-allocated buffers.
+    for (const auto& op : output_plan_) {
       RESPOND_ALL_AND_SET_TRUE_IF_ORT_ERROR(
           responses, request_count, all_response_failed,
           ort_api->BindOutputToDevice(
-              io_binding_, output_name.first.c_str(),
-              memory_type == TRITONSERVER_MEMORY_GPU ? cuda_allocator_info_
-                                                     : cpu_allocator_info_));
+              binding, op.name_cstr, op.allocator_info));
     }
   }
 
@@ -2337,9 +2970,30 @@ ModelInstanceState::ProcessRequests(
   // Wait for any in-flight input tensor copies to complete.
 #ifdef TRITON_ENABLE_ROCM
   if (cuda_copy) {
-    static_cast<void>(hipStreamSynchronize(static_cast<hipStream_t>(CudaStream())));
+    static_cast<void>(
+        hipStreamSynchronize(static_cast<hipStream_t>(CudaStream())));
   }
 #endif
+
+  if (pipeline_) {
+    // The runner takes the batch even if gathering failed: it owns the
+    // binding's outputs from here on, frees the slot and completes the
+    // requests on every path.
+    io_tensor_wrapper.ctx_ = nullptr;
+    RunJob job;
+    job.slot = slot;
+    job.binding = binding;
+    job.total_batch_size = total_batch_size;
+    job.all_response_failed = all_response_failed;
+    job.exec_start_ns = exec_start_ns;
+    job.requests.assign(requests, requests + request_count);
+    job.responses = std::move(responses);
+    runner_q_.Push(std::move(job));
+    // Triton forms the next batch when Execute returns, so return only once
+    // the runner can take it; until then requests keep joining the queue.
+    WaitForFreeSlot();
+    return;
+  }
 
   uint64_t compute_start_ns = 0;
   SET_TIMESTAMP(compute_start_ns);
@@ -2347,7 +3001,7 @@ ModelInstanceState::ProcessRequests(
   if (!all_response_failed) {
     RESPOND_ALL_AND_SET_TRUE_IF_ERROR(
         responses, request_count, all_response_failed,
-        OrtRun(&responses, request_count));
+        OrtRun(&responses, request_count, binding));
   }
 
   uint64_t compute_end_ns = 0;
@@ -2357,48 +3011,16 @@ ModelInstanceState::ProcessRequests(
     RESPOND_ALL_AND_SET_TRUE_IF_ERROR(
         responses, request_count, all_response_failed,
         ReadOutputTensors(
-            total_batch_size, requests, request_count, &responses));
+            total_batch_size, requests, request_count, &responses, binding));
   }
 
   uint64_t exec_end_ns = 0;
   SET_TIMESTAMP(exec_end_ns);
 
-  // Send all the responses that haven't already been sent because of
-  // an earlier error. Note that the responses are not set to nullptr
-  // here as we need that indication below to determine if the request
-  // we successful or not.
-  for (auto& response : responses) {
-    if (response != nullptr) {
-      LOG_IF_ERROR(
-          TRITONBACKEND_ResponseSend(
-              response, TRITONSERVER_RESPONSE_COMPLETE_FINAL, nullptr),
-          "failed to send onnxruntime backend response");
-    }
-  }
-
-  // Report statistics for each request.
-  for (uint32_t r = 0; r < request_count; ++r) {
-    auto& request = requests[r];
-    LOG_IF_ERROR(
-        TRITONBACKEND_ModelInstanceReportStatistics(
-            TritonModelInstance(), request,
-            (responses[r] != nullptr) /* success */, exec_start_ns,
-            compute_start_ns, compute_end_ns, exec_end_ns),
-        "failed reporting request statistics");
-
-    LOG_IF_ERROR(
-        TRITONBACKEND_RequestRelease(request, TRITONSERVER_REQUEST_RELEASE_ALL),
-        "failed releasing request");
-  }
-
-  if (!all_response_failed) {
-    // Report the entire batch statistics.
-    LOG_IF_ERROR(
-        TRITONBACKEND_ModelInstanceReportBatchStatistics(
-            TritonModelInstance(), total_batch_size, exec_start_ns,
-            compute_start_ns, compute_end_ns, exec_end_ns),
-        "failed reporting batch request statistics");
-  }
+  CompleteExecution(
+      requests, request_count, std::move(responses), total_batch_size,
+      all_response_failed, exec_start_ns, compute_start_ns, compute_end_ns,
+      exec_end_ns);
 }
 
 #ifdef TRITON_ENABLE_GPU
@@ -2435,11 +3057,10 @@ IsFatalCudaError(cudaError_t err)
 TRITONSERVER_Error*
 ModelInstanceState::OrtRun(
     std::vector<TRITONBACKEND_Response*>* responses,
-    const uint32_t response_count)
+    const uint32_t response_count, OrtIoBinding* binding)
 {
   TRITONSERVER_Error* err = nullptr;
-  OrtStatus* status =
-      ort_api->RunWithBinding(session_, runOptions_, io_binding_);
+  OrtStatus* status = ort_api->RunWithBinding(session_, runOptions_, binding);
   if (status != nullptr) {
     OrtErrorCode code = ort_api->GetErrorCode(status);
     std::string msg = std::string(ort_api->GetErrorMessage(status));
@@ -2482,14 +3103,421 @@ ModelInstanceState::OrtRun(
 }
 
 TRITONSERVER_Error*
+ModelInstanceState::InitPersistentInputBinding()
+{
+  use_persistent_input_binding_ = false;
+  persistent_on_device_ = false;
+
+  if (persistent_input_binding_ == 0) {
+    LOG_MESSAGE(
+        TRITONSERVER_LOG_INFO,
+        "persistent input binding disabled by model parameter");
+    return nullptr;
+  }
+
+  // Needs a batch dimension to key bindings on, and every input must be
+  // present in every request with a row size known at init.
+  if (model_state_->MaxBatchSize() <= 0) {
+    return nullptr;
+  }
+  if (!StateForModel()->BatchInputs().empty()) {
+    return nullptr;
+  }
+  triton::common::TritonJson::Value sequence_batching;
+  if (model_state_->ModelConfig().Find(
+          "sequence_batching", &sequence_batching)) {
+    return nullptr;
+  }
+
+  // Drive off the config input list, not input_tensor_infos_: the latter also
+  // holds overridable initializers, which are not sent per request.
+  triton::common::TritonJson::Value ios;
+  RETURN_IF_ERROR(model_state_->ModelConfig().MemberAsArray("input", &ios));
+
+  std::vector<std::string> names;
+  for (size_t i = 0; i < ios.ArraySize(); i++) {
+    triton::common::TritonJson::Value io;
+    RETURN_IF_ERROR(ios.IndexAsObject(i, &io));
+    std::string io_name;
+    RETURN_IF_ERROR(io.MemberAsString("name", &io_name));
+    bool io_optional = false;
+    RETURN_IF_ERROR(io.MemberAsBool("optional", &io_optional));
+    if (io_optional || StateForModel()->IsInputRagged(io_name)) {
+      return nullptr;
+    }
+
+    auto iti = input_tensor_infos_.find(io_name);
+    if (iti == input_tensor_infos_.end()) {
+      return nullptr;
+    }
+    const auto& info = iti->second;
+    if (info.type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING ||
+        info.dims_.empty()) {
+      return nullptr;
+    }
+    for (size_t d = 1; d < info.dims_.size(); d++) {
+      if (info.dims_[d] < 0) {
+        return nullptr;
+      }
+    }
+    names.push_back(io_name);
+  }
+  if (names.empty()) {
+    return nullptr;
+  }
+
+  const size_t max_batch = static_cast<size_t>(model_state_->MaxBatchSize());
+
+  // MIGraphX + HIP graphs capture the first H2D from a host-pinned OrtValue
+  // and ignore later overwrites of that host buffer. Staging on the device and
+  // letting the collector H2D into the same GPU pointer each run is the path
+  // that stays correct (the EP re-reads device memory).
+  const bool want_device_staging =
+      (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) &&
+      model_state_->UsesMIGraphX() && (cuda_allocator_info_ != nullptr);
+
+  persistent_inputs_.reserve(names.size());
+  for (const auto& name : names) {
+    const auto& info = input_tensor_infos_.find(name)->second;
+    int64_t row_elems = 1;
+    for (size_t i = 1; i < info.dims_.size(); i++) {
+      row_elems *= info.dims_[i];
+    }
+
+    persistent_inputs_.emplace_back();
+    PersistentInput& pi = persistent_inputs_.back();
+    pi.name = name;
+    pi.dims = info.dims_;
+    pi.type = info.type_;
+    pi.row_bytes = row_elems * TRITONSERVER_DataTypeByteSize(
+                                   ConvertFromOnnxDataType(info.type_));
+    pi.slots.resize(staging_slots_);
+    for (auto& slot : pi.slots) {
+      TRITONSERVER_Error* alloc_err = nullptr;
+      if (want_device_staging) {
+        alloc_err = BackendMemory::Create(
+            model_state_->TritonMemoryManager(),
+            {BackendMemory::AllocationType::GPU}, DeviceId(),
+            pi.row_bytes * max_batch, &slot.memory);
+        if (alloc_err != nullptr) {
+          // Do not fall back to host-pinned staging: that is the stale-output
+          // path for this EP. Drop persistent binding instead.
+          TRITONSERVER_ErrorDelete(alloc_err);
+          for (auto& drop : persistent_inputs_) {
+            for (auto& s : drop.slots) {
+              delete s.memory;
+              s.memory = nullptr;
+            }
+          }
+          persistent_inputs_.clear();
+          LOG_MESSAGE(
+              TRITONSERVER_LOG_WARN,
+              (std::string("MIGraphX persistent GPU staging failed for '") +
+               Name() +
+               "'; falling back to per-run IOBinding so outputs stay correct")
+                  .c_str());
+          return nullptr;
+        }
+      } else {
+        RETURN_IF_ERROR(BackendMemory::Create(
+            model_state_->TritonMemoryManager(),
+            {BackendMemory::AllocationType::CPU_PINNED_POOL,
+             BackendMemory::AllocationType::CPU},
+            0 /* memory_type_id */, pi.row_bytes * max_batch, &slot.memory));
+      }
+      slot.base = slot.memory->MemoryPtr();
+      slot.memory_type = slot.memory->MemoryType();
+      slot.memory_type_id = slot.memory->MemoryTypeId();
+    }
+  }
+  persistent_bindings_.resize(staging_slots_);
+
+  use_persistent_input_binding_ = true;
+  persistent_on_device_ = want_device_staging;
+  LOG_MESSAGE(
+      TRITONSERVER_LOG_INFO,
+      (std::string("persistent input binding enabled for ") +
+       std::to_string(persistent_inputs_.size()) + " inputs at max batch " +
+       std::to_string(max_batch) + ", staging slots " +
+       std::to_string(staging_slots_) + ", staging " +
+       (persistent_on_device_ ? "GPU" : "host-pinned"))
+          .c_str());
+  return nullptr;
+}
+
+TRITONSERVER_Error*
+ModelInstanceState::SetInputTensorsPersistent(
+    size_t total_batch_size, TRITONBACKEND_Request** requests,
+    const uint32_t request_count, BackendInputCollector* collector,
+    std::vector<const char*>* input_names, bool* cuda_copy, size_t slot,
+    OrtIoBinding** binding)
+{
+  auto& entry = persistent_bindings_[slot][total_batch_size];
+  const bool build = (entry.binding == nullptr);
+  if (build) {
+    RETURN_IF_ORT_ERROR(ort_api->CreateIoBinding(session_, &entry.binding));
+    entry.input_tensors.reserve(persistent_inputs_.size());
+  }
+  *binding = entry.binding;
+
+  bool gathered = false;
+  if (direct_input_gather_ != 0) {
+    gathered = GatherPersistentInputsDirect(
+        requests, request_count, total_batch_size, slot);
+    if (!gathered && !direct_gather_warned_) {
+      direct_gather_warned_ = true;
+      LOG_MESSAGE(
+          TRITONSERVER_LOG_WARN,
+          (std::string("direct input gather fell back to the input collector "
+                       "for '") +
+           Name() + "'; later fallbacks are not logged")
+              .c_str());
+    }
+  }
+
+  for (const auto& pi : persistent_inputs_) {
+    const StagingSlot& stg = pi.slots[slot];
+    const size_t batchn_byte_size = pi.row_bytes * total_batch_size;
+
+    // Gather into our buffer rather than one the collector allocates: the
+    // stable data pointer is what lets the OrtValue and binding outlive the
+    // run.
+    if (!gathered) {
+      const char* dst = nullptr;
+      size_t dst_bytes = 0;
+      TRITONSERVER_MemoryType dst_type;
+      int64_t dst_type_id;
+      RETURN_IF_ERROR(collector->ProcessTensor(
+          pi.name.c_str(), stg.base, batchn_byte_size,
+          {{stg.memory_type, stg.memory_type_id}}, &dst, &dst_bytes, &dst_type,
+          &dst_type_id));
+      RETURN_ERROR_IF_TRUE(
+          dst != stg.base, TRITONSERVER_ERROR_INTERNAL,
+          std::string("input '") + pi.name +
+              "' was not gathered into its persistent staging buffer");
+    }
+
+    if (build) {
+      std::vector<int64_t> batchn_shape(pi.dims.begin(), pi.dims.end());
+      batchn_shape[0] = static_cast<int64_t>(total_batch_size);
+      entry.input_tensors.emplace_back(nullptr);
+      const OrtMemoryInfo* allocator_info =
+          (stg.memory_type == TRITONSERVER_MEMORY_GPU) ? cuda_allocator_info_
+                                                       : cpu_allocator_info_;
+      RETURN_IF_ORT_ERROR(ort_api->CreateTensorWithDataAsOrtValue(
+          allocator_info, stg.base, batchn_byte_size, batchn_shape.data(),
+          batchn_shape.size(), pi.type, &entry.input_tensors.back()));
+      RETURN_IF_ORT_ERROR(ort_api->BindInput(
+          entry.binding, pi.name.c_str(), entry.input_tensors.back()));
+    }
+    input_names->emplace_back(pi.name.c_str());
+  }
+
+  if (!gathered) {
+    *cuda_copy |= collector->Finalize();
+  }
+  return nullptr;
+}
+
+bool
+ModelInstanceState::GatherPersistentInputsDirect(
+    TRITONBACKEND_Request** requests, const uint32_t request_count,
+    size_t total_batch_size, size_t slot)
+{
+  gather_requests_ = requests;
+  gather_request_count_ = request_count;
+  gather_total_batch_size_ = total_batch_size;
+  gather_slot_ = slot;
+  gather_fj_.Run();
+  for (const uint8_t ok : gather_part_ok_) {
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool
+ModelInstanceState::GatherPersistentInputs(size_t part)
+{
+  // Input by input with a local offset, so each part touches only its own
+  // inputs and the writes into each staging buffer stay sequential.
+  for (const size_t i : gather_parts_[part]) {
+    const PersistentInput& pi = persistent_inputs_[i];
+    const size_t capacity = pi.row_bytes * gather_total_batch_size_;
+    char* base = pi.slots[gather_slot_].base;
+    size_t offset = 0;
+    for (uint32_t r = 0; r < gather_request_count_; ++r) {
+      if (!GatherInputRows(pi, gather_requests_[r], base, capacity, &offset)) {
+        return false;
+      }
+    }
+    if (offset != capacity) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool
+ModelInstanceState::GatherInputRows(
+    const PersistentInput& pi, TRITONBACKEND_Request* request, char* base,
+    size_t capacity, size_t* offset)
+{
+  const char* host_policy = HostPolicyName().c_str();
+  TRITONBACKEND_Input* input;
+  const int64_t* shape;
+  uint32_t dims_count;
+  uint64_t byte_size;
+  uint32_t buffer_count;
+  TRITONSERVER_Error* err =
+      TRITONBACKEND_RequestInput(request, pi.name.c_str(), &input);
+  if (err == nullptr) {
+    err = TRITONBACKEND_InputPropertiesForHostPolicy(
+        input, host_policy, nullptr, nullptr, &shape, &dims_count, &byte_size,
+        &buffer_count);
+  }
+  if (err != nullptr) {
+    TRITONSERVER_ErrorDelete(err);
+    return false;
+  }
+  if ((dims_count == 0) || (shape[0] < 0) ||
+      (byte_size != static_cast<uint64_t>(shape[0]) * pi.row_bytes) ||
+      (*offset + byte_size > capacity)) {
+    return false;
+  }
+
+  size_t copied = 0;
+  for (uint32_t b = 0; b < buffer_count; ++b) {
+    const void* src;
+    uint64_t src_bytes;
+    TRITONSERVER_MemoryType memory_type = TRITONSERVER_MEMORY_CPU;
+    int64_t memory_type_id = 0;
+    err = TRITONBACKEND_InputBufferForHostPolicy(
+        input, host_policy, b, &src, &src_bytes, &memory_type, &memory_type_id);
+    if (err != nullptr) {
+      TRITONSERVER_ErrorDelete(err);
+      return false;
+    }
+    if ((memory_type == TRITONSERVER_MEMORY_GPU) ||
+        (copied + src_bytes > byte_size)) {
+      return false;
+    }
+    std::memcpy(base + *offset + copied, src, src_bytes);
+    copied += src_bytes;
+  }
+  if (copied != byte_size) {
+    return false;
+  }
+  *offset += byte_size;
+  return true;
+}
+
+TRITONSERVER_Error*
+ModelInstanceState::BuildOutputPlan(TRITONBACKEND_Request* request)
+{
+  TRITONSERVER_MemoryType preferred_memory_type = TRITONSERVER_MEMORY_CPU;
+  int64_t preferred_memory_type_id = 0;
+  if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) {
+    preferred_memory_type = TRITONSERVER_MEMORY_GPU;
+    preferred_memory_type_id = DeviceId();
+  }
+
+  const auto& model_outputs = StateForModel()->ModelOutputs();
+  output_plan_.clear();
+  output_plan_.reserve(model_outputs.size());
+
+  // [TODO] should collect only the outputs needed by some request.
+  for (const auto& output : model_outputs) {
+    OutputPlan op;
+    op.name = &output.first;
+    op.name_cstr = output.first.c_str();
+    op.tensor_index = output.second.first;
+    op.state_index = output.second.second;
+    op.batch_output = StateForModel()->FindBatchOutput(output.first);
+
+    // Strings bind to CPU. Everything else takes the destination's preferred
+    // location, which the existing code already assumes is the same for every
+    // request, so resolving it once from any request is equivalent.
+    auto iit = output_tensor_infos_.find(output.first);
+    if (iit == output_tensor_infos_.end()) {
+      LOG_MESSAGE(
+          TRITONSERVER_LOG_VERBOSE,
+          (std::string(
+               "Error while retrieving output data type. Using cpu "
+               "as preferred location for output: " +
+               output.first)
+               .c_str()));
+    } else if (iit->second.type_ != ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING) {
+      op.memory_type = preferred_memory_type;
+      op.memory_type_id = preferred_memory_type_id;
+      auto err = TRITONBACKEND_RequestOutputBufferProperties(
+          request, op.name_cstr, /*byte_size*/ nullptr, &op.memory_type,
+          &op.memory_type_id);
+      if (err != nullptr) {
+        LOG_MESSAGE(
+            TRITONSERVER_LOG_VERBOSE,
+            (std::string(
+                 "Output Properties Unavailable. Using cpu as "
+                 "preferred location for output: " +
+                 output.first + " Error: " + TRITONSERVER_ErrorMessage(err))
+                 .c_str()));
+        TRITONSERVER_ErrorDelete(err);
+        op.memory_type = TRITONSERVER_MEMORY_CPU;
+        op.memory_type_id = 0;
+      }
+    }
+
+    if (cuda_allocator_info_ == nullptr) {
+      op.memory_type = TRITONSERVER_MEMORY_CPU;
+      op.memory_type_id = 0;
+    }
+    op.allocator_info = (op.memory_type == TRITONSERVER_MEMORY_GPU)
+                            ? cuda_allocator_info_
+                            : cpu_allocator_info_;
+
+    auto sit = scalar_outputs_.find(output.first);
+    op.scalar_dims = (sit == scalar_outputs_.end()) ? nullptr : &sit->second;
+
+    output_plan_.push_back(op);
+  }
+
+  output_plan_built_ = true;
+  LOG_MESSAGE(
+      TRITONSERVER_LOG_INFO, (std::string("output plan built for ") +
+                              std::to_string(output_plan_.size()) + " outputs")
+                                 .c_str());
+  return nullptr;
+}
+
+TRITONSERVER_Error*
 ModelInstanceState::SetInputTensors(
     size_t total_batch_size, TRITONBACKEND_Request** requests,
     const uint32_t request_count,
     std::vector<TRITONBACKEND_Response*>* responses,
     BackendInputCollector* collector, std::vector<const char*>* input_names,
-    bool* cuda_copy)
+    bool* cuda_copy, size_t slot, OrtIoBinding** binding)
 {
+  if (use_persistent_input_binding_) {
+    return SetInputTensorsPersistent(
+        total_batch_size, requests, request_count, collector, input_names,
+        cuda_copy, slot, binding);
+  }
+  *binding = transient_binding_;
+
   const int max_batch_size = model_state_->MaxBatchSize();
+
+  // When ORT_MIGRAPHX_INPUTS_ON_HOST is set, keep inputs host-resident (pinned)
+  // for GPU instances instead of pre-copying them to device in the collector.
+  // This hands the execution provider CPU-resident inputs so the MIGraphX
+  // plugin EP's coalesced-input path (ORT_MIGRAPHX_COALESCE_IO) can batch every
+  // per-input H2D into a single transfer, rather than Triton issuing one H2D
+  // per input here. Defaults off (inputs bound on device, prior behavior).
+  static const bool inputs_on_host{[] {
+    const char* value{std::getenv("ORT_MIGRAPHX_INPUTS_ON_HOST")};
+    return value != nullptr &&
+           (std::string(value) == "1" || std::string(value) == "true");
+  }()};
 
   // All requests must have equally-sized input tensors so use any
   // request as the representative for the input tensors.
@@ -2555,12 +3583,15 @@ ModelInstanceState::SetInputTensors(
       int64_t memory_type_id;
       std::vector<std::pair<TRITONSERVER_MemoryType, int64_t>>
           allowed_input_types;
-      if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU) {
+      if (Kind() == TRITONSERVER_INSTANCEGROUPKIND_GPU && !inputs_on_host) {
         allowed_input_types = {
             {TRITONSERVER_MEMORY_GPU, DeviceId()},
             {TRITONSERVER_MEMORY_CPU_PINNED, 0},
             {TRITONSERVER_MEMORY_CPU, 0}};
       } else {
+        // Host-resident inputs (pinned preferred). For GPU instances this is
+        // gated by ORT_MIGRAPHX_INPUTS_ON_HOST so the EP performs a single
+        // coalesced H2D instead of one copy per input in the collector.
         allowed_input_types = {
             {TRITONSERVER_MEMORY_CPU_PINNED, 0}, {TRITONSERVER_MEMORY_CPU, 0}};
       }
@@ -2598,7 +3629,7 @@ ModelInstanceState::SetInputTensors(
             &input_tensors_.back()));
       }
       RETURN_IF_ORT_ERROR(
-          ort_api->BindInput(io_binding_, input_name, input_tensors_.back()));
+          ort_api->BindInput(*binding, input_name, input_tensors_.back()));
     } else {
       // For BYTES input, we need to convert the serialized string
       // representation into what is required for ORT. ORT expects a
@@ -2620,7 +3651,7 @@ ModelInstanceState::SetInputTensors(
       RETURN_IF_ORT_ERROR(ort_api->FillStringTensor(
           input_tensors_.back(), string_ptrs.data(), string_ptrs.size()));
       RETURN_IF_ORT_ERROR(
-          ort_api->BindInput(io_binding_, input_name, input_tensors_.back()));
+          ort_api->BindInput(*binding, input_name, input_tensors_.back()));
     }
   }
 
@@ -2654,7 +3685,7 @@ ModelInstanceState::SetInputTensors(
           &input_tensors_.back()));
 
       RETURN_IF_ORT_ERROR(ort_api->BindInput(
-          io_binding_, input_name.c_str(), input_tensors_.back()));
+          *binding, input_name.c_str(), input_tensors_.back()));
     }
   }
 
@@ -2786,7 +3817,8 @@ ModelInstanceState::SetStringInputTensor(
 #ifdef TRITON_ENABLE_ROCM
   // Synchronize to ensure the buffer is ready to be modified
   if (*cuda_copy) {
-    static_cast<void>(hipStreamSynchronize(static_cast<hipStream_t>(CudaStream())));
+    static_cast<void>(
+        hipStreamSynchronize(static_cast<hipStream_t>(CudaStream())));
 
     *cuda_copy = false;
   }
@@ -2903,7 +3935,7 @@ TRITONSERVER_Error*
 ModelInstanceState::ReadOutputTensors(
     size_t total_batch_size, TRITONBACKEND_Request** requests,
     const uint32_t request_count,
-    std::vector<TRITONBACKEND_Response*>* responses)
+    std::vector<TRITONBACKEND_Response*>* responses, OrtIoBinding* binding)
 {
   BackendOutputResponder responder(
       requests, request_count, responses, model_state_->TritonMemoryManager(),
@@ -2912,36 +3944,25 @@ ModelInstanceState::ReadOutputTensors(
 
   // Use to hold string output contents
   bool cuda_copy = false;
-  auto& model_outputs = StateForModel()->ModelOutputs();
 
+  output_tensors_.assign(output_plan_.size(), nullptr);
   size_t output_count = 0;
   RETURN_IF_ORT_ERROR(ort_api->GetBoundOutputValues(
-      io_binding_, default_allocator_, &output_buffer_, &output_count));
-  if (output_count != model_outputs.size()) {
+      binding, default_allocator_, &output_buffer_, &output_count));
+  if (output_count != output_plan_.size()) {
     RETURN_IF_ERROR(TRITONSERVER_ErrorNew(
         TRITONSERVER_ERROR_INTERNAL,
         ("Retrieved output count is not equal to expected count.")));
   }
 
-  std::vector<std::vector<char>> string_buffers;
-  auto model_outputs_it = model_outputs.begin();
-  for (size_t idx = 0; idx < model_outputs.size(); idx++, model_outputs_it++) {
+  for (size_t idx = 0; idx < output_plan_.size(); idx++) {
+    const auto& op = output_plan_[idx];
     OrtValue* output_tensor = output_tensors_[idx] = output_buffer_[idx];
-    const std::string& name = model_outputs_it->first;
-    auto& output_tensor_pair = model_outputs_it->second;
+    const std::string& name = *op.name;
+    const std::pair<TRITONSERVER_MemoryType, int64_t> alloc_perference{
+        op.memory_type, op.memory_type_id};
 
-    auto output_device_info_iter = output_device_info_.find(name);
-    if (output_device_info_iter == output_device_info_.end()) {
-      RETURN_IF_ERROR(TRITONSERVER_ErrorNew(
-          TRITONSERVER_ERROR_INTERNAL,
-          (std::string("device info for output tensor '") + name +
-           "' not found")
-              .c_str()));
-    }
-
-    const auto& alloc_perference = output_device_info_iter->second;
-
-    const BatchOutput* batch_output = StateForModel()->FindBatchOutput(name);
+    const BatchOutput* batch_output = op.batch_output;
     if (batch_output == nullptr) {
       if (output_tensor == nullptr) {
         RETURN_IF_ERROR(TRITONSERVER_ErrorNew(
@@ -2950,11 +3971,14 @@ ModelInstanceState::ReadOutputTensors(
                 .c_str()));
       }
 
-      std::vector<int64_t> batchn_shape;
+      auto& batchn_shape = output_shape_scratch_;
+      auto& string_buffers = output_string_scratch_;
+      auto& offsets = output_offsets_scratch_;
+      batchn_shape.clear();
+      string_buffers.clear();
+      offsets.clear();
       TRITONSERVER_DataType dtype;
       void* output_buffer;
-      std::vector<std::vector<char>> string_buffers;
-      std::vector<size_t> offsets;
 
       RETURN_IF_ERROR(ReadOutputTensor(
           batchn_shape, dtype, output_tensor, &output_buffer, string_buffers,
@@ -2964,8 +3988,7 @@ ModelInstanceState::ReadOutputTensors(
       // scalar and it would use the dimensions specified in the model
       // configuration.
       if (batchn_shape.size() == 0) {
-        auto scalar_output_dims_it = scalar_outputs_.find(name);
-        if (scalar_output_dims_it == scalar_outputs_.end()) {
+        if (op.scalar_dims == nullptr) {
           return TRITONSERVER_ErrorNew(
               TRITONSERVER_ERROR_INTERNAL,
               std::string(
@@ -2973,10 +3996,10 @@ ModelInstanceState::ReadOutputTensors(
                   " in the model configuration.")
                   .c_str());
         }
-        batchn_shape = scalar_output_dims_it->second;
+        batchn_shape = *op.scalar_dims;
       }
 
-      if (output_tensor_pair.first != -1) {
+      if (op.tensor_index != -1) {
         if (dtype == TRITONSERVER_TYPE_BYTES) {
           auto content = string_buffers.back().data();
           cuda_copy |= SetStringOutputBuffer(
@@ -2989,7 +4012,7 @@ ModelInstanceState::ReadOutputTensors(
         }
       }
 
-      if (output_tensor_pair.second != -1) {
+      if (op.state_index != -1) {
         std::vector<TRITONBACKEND_State*> states;
         if (dtype == TRITONSERVER_TYPE_BYTES) {
           auto content = string_buffers.back().data();

@@ -302,6 +302,60 @@ backend config. Config values provided in model config will be ignored.
 --backend-config=onnxruntime,enable-global-threadpool=<0,1>, --backend-config=onnxruntime,intra_op_thread_count=<int> , --backend-config=onnxruntime,inter_op_thread_count=<int>
 ```
 
+#### Persistent input binding (MIGraphX)
+
+For batched models the backend gathers each input into an instance-owned
+staging buffer and keeps the ORT `IoBinding` across runs. On CPU that buffer is
+pinned host memory.
+
+The MIGraphX plugin EP captures HIP graphs on the first `RunWithBinding`. If
+the bound `OrtValue` is host-pinned, later overwrites of that host buffer are
+not copied again, so every request after the first at a given batch size
+returns the first request's outputs. For GPU instances that use the `migraphx`
+execution accelerator, staging is therefore allocated **on the device**. The
+collector issues an H2D into the same GPU pointer each run; the graph re-reads
+device memory and outputs stay correct. `max_batch_size` and dynamic batching
+are unchanged.
+
+Set `parameters { key: "persistent_input_binding" value: { string_value: "0" } }`
+to turn the optimization off and build a new binding every run (correct, slower).
+
+#### MIGraphX plugin EP build prerequisites
+
+GPU support on this branch is provided entirely out-of-tree by the MIGraphX
+plugin EP, built from the `onnxruntime-ep-amdgpu` repository:
+
+* The plugin EP is built against the ROCm MIGraphX install
+  (`--migraphx_home`, pointing at `/opt/rocm`) and the prebuilt ONNX Runtime
+  core staged during the Docker build (`--onnxrt_home`).
+* `onnxruntime-ep-amdgpu/CMakeLists.txt` requires CMake >= 4.2, which is newer
+  than the cmake shipped in the base image. `tools/gen_ort_dockerfile.py`
+  installs a compatible cmake via pip for just this build stage and points
+  the plugin's `build.sh` at it explicitly with `--cmake_path`, leaving the
+  image's system cmake untouched for every other build stage.
+* The plugin EP repo/branch used during the build can be overridden with the
+  `MIGRAPHX_EP_REPO` and `MIGRAPHX_EP_BRANCH` build args.
+* The resulting `libmigraphx-ep.so` is registered at runtime by the Triton
+  backend via `RegisterExecutionProviderLibrary`.
+
+#### ONNX Runtime core fetched from NuGet
+
+As of 2026-11-17, `microsoft/onnxruntime` on GitHub was returning 404 for its
+source checkout, tags, and release tarballs, which broke the normal
+source-build path used by `tools/gen_ort_dockerfile.py`.
+
+As a workaround, the Docker build now fetches the prebuilt, EP-agnostic ONNX
+Runtime core from NuGet (`microsoft.ml.onnxruntime`) instead of building it
+from source. This is safe for this branch specifically because all ROCm /
+MIGraphX support is provided out-of-tree by the plugin EP (see above), so the
+generic `linux-x64` NuGet package is sufficient — the ONNX Runtime core itself
+does not need to be ROCm-aware.
+
+Implication: `ONNXRUNTIME_VERSION` must correspond to a published
+`microsoft.ml.onnxruntime` NuGet package version, not just a GitHub release
+tag. If GitHub source access is restored upstream, this workaround can likely
+be reverted.
+
 #### Default Max Batch Size
 
 The default-max-batch-size value is used for max_batch_size during

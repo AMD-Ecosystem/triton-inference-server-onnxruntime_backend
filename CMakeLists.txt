@@ -137,6 +137,11 @@ set(TRITON_BUILD_ONNXRUNTIME_REPO "" CACHE STRING "ONNX Runtime (ROCm) git repo 
 set(TRITON_BUILD_ONNXRUNTIME_BRANCH "" CACHE STRING "ONNX Runtime (ROCm) git branch for build-from-source")
 set(TRITON_BUILD_MIGRAPHX_REPO "" CACHE STRING "MIGraphX git repo URL for build-from-source")
 set(TRITON_BUILD_MIGRAPHX_BRANCH "" CACHE STRING "MIGraphX git branch for build-from-source")
+set(TRITON_BUILD_MIGRAPHX_PACKAGE_URL "" CACHE STRING "debian12 pool URL for amdrocm10-migraphx debs (headers + cmake for the plugin EP)")
+set(TRITON_BUILD_MIGRAPHX_PACKAGE_VERSION "" CACHE STRING "MIGraphX package version tag from build.py, e.g. 2.19.0+rocm10.2.0")
+set(TRITON_BUILD_MIGRAPHX_EP_REPO "" CACHE STRING "onnxruntime-ep-amdgpu git URL; when set, rebuild libmigraphx-ep.so from this repo")
+set(TRITON_BUILD_MIGRAPHX_EP_BRANCH "" CACHE STRING "onnxruntime-ep-amdgpu git branch, tag, or commit")
+set(TRITON_BUILD_MIGRAPHX_EP_CACHE_BUST "" CACHE STRING "Docker cache-bust token for the plugin EP rebuild stage")
 set(TRITON_BUILD_ONNXRUNTIME_OPENVINO_VERSION "" CACHE STRING "ONNXRuntime OpenVINO version to build")
 set(TRITON_BUILD_TARGET_PLATFORM "" CACHE STRING "Target platform for ONNXRuntime build")
 set(TRITON_BUILD_CUDA_VERSION "" CACHE STRING "Version of CUDA install")
@@ -482,6 +487,23 @@ if(TRITON_ONNXRUNTIME_DOCKER_BUILD)
   if(NOT ${TRITON_BUILD_MIGRAPHX_BRANCH} STREQUAL "")
     set(_GEN_FLAGS ${_GEN_FLAGS} "--migraphx-branch=${TRITON_BUILD_MIGRAPHX_BRANCH}")
   endif()
+  if(NOT ${TRITON_BUILD_MIGRAPHX_PACKAGE_URL} STREQUAL "")
+    set(_GEN_FLAGS ${_GEN_FLAGS} "--migraphx-package-url=${TRITON_BUILD_MIGRAPHX_PACKAGE_URL}")
+  endif()
+  if(NOT ${TRITON_BUILD_MIGRAPHX_PACKAGE_VERSION} STREQUAL "")
+    set(_GEN_FLAGS ${_GEN_FLAGS} "--migraphx-package-version=${TRITON_BUILD_MIGRAPHX_PACKAGE_VERSION}")
+  endif()
+  if(NOT ${TRITON_BUILD_MIGRAPHX_EP_REPO} STREQUAL "")
+    set(_GEN_FLAGS ${_GEN_FLAGS} "--migraphx-ep-repo=${TRITON_BUILD_MIGRAPHX_EP_REPO}")
+  endif()
+  if(NOT ${TRITON_BUILD_MIGRAPHX_EP_BRANCH} STREQUAL "")
+    set(_GEN_FLAGS ${_GEN_FLAGS} "--migraphx-ep-branch=${TRITON_BUILD_MIGRAPHX_EP_BRANCH}")
+  endif()
+
+  set(MIGRAPHX_EP_DOCKER_ARGS "")
+  if(${TRITON_ENABLE_ONNXRUNTIME_MIGRAPHX})
+    set(MIGRAPHX_EP_DOCKER_ARGS --build-arg MIGRAPHX_EP_CACHE_BUST=${TRITON_BUILD_MIGRAPHX_EP_CACHE_BUST})
+  endif()
 
   set(ENABLE_GPU_EXTRA_ARGS "")
   if(${TRITON_ENABLE_GPU})
@@ -493,7 +515,7 @@ if(TRITON_ONNXRUNTIME_DOCKER_BUILD)
       OUTPUT
         onnxruntime/lib/${ONNXRUNTIME_LIBRARY}
       COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_ort_dockerfile.py --triton-container="${TRITON_BUILD_CONTAINER}" --ort-version="${TRITON_BUILD_ONNXRUNTIME_VERSION}" --trt-version="${TRT_VERSION}" --onnx-tensorrt-tag="${TRITON_ONNX_TENSORRT_REPO_TAG}" ${_GEN_FLAGS} --output=Dockerfile.ort ${ENABLE_GPU_EXTRA_ARGS}
-      COMMAND docker build --memory ${TRITON_ONNXRUNTIME_DOCKER_MEMORY} ${TRITON_ONNXRUNTIME_DOCKER_CACHE_ARGS} -t ${TRITON_ONNXRUNTIME_DOCKER_IMAGE} -f ./Dockerfile.ort ${CMAKE_CURRENT_SOURCE_DIR}
+      COMMAND docker build --memory ${TRITON_ONNXRUNTIME_DOCKER_MEMORY} ${TRITON_ONNXRUNTIME_DOCKER_CACHE_ARGS} ${MIGRAPHX_EP_DOCKER_ARGS} -t ${TRITON_ONNXRUNTIME_DOCKER_IMAGE} -f ./Dockerfile.ort ${CMAKE_CURRENT_SOURCE_DIR}
       COMMAND powershell.exe -noprofile -c "docker rm onnxruntime_backend_ort > $null 2>&1; if ($LASTEXITCODE) { 'error ignored...' }; exit 0"
       COMMAND docker create --name onnxruntime_backend_ort ${TRITON_ONNXRUNTIME_DOCKER_IMAGE}
       COMMAND rmdir /s/q onnxruntime
@@ -506,7 +528,7 @@ if(TRITON_ONNXRUNTIME_DOCKER_BUILD)
       OUTPUT
         onnxruntime/lib/${ONNXRUNTIME_LIBRARY}
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_ort_dockerfile.py  --ort-build-config="${CMAKE_BUILD_TYPE}" --triton-container="${TRITON_BUILD_CONTAINER}" --ort-version="${TRITON_BUILD_ONNXRUNTIME_VERSION}" --trt-version="${TRT_VERSION}" --onnx-tensorrt-tag="${TRITON_ONNX_TENSORRT_REPO_TAG}" ${_GEN_FLAGS} --output=Dockerfile.ort ${ENABLE_GPU_EXTRA_ARGS}
-      COMMAND docker build ${TRITON_ONNXRUNTIME_DOCKER_CACHE_ARGS} -t ${TRITON_ONNXRUNTIME_DOCKER_IMAGE} -f ./Dockerfile.ort ${CMAKE_CURRENT_SOURCE_DIR}
+      COMMAND docker build ${TRITON_ONNXRUNTIME_DOCKER_CACHE_ARGS} ${MIGRAPHX_EP_DOCKER_ARGS} -t ${TRITON_ONNXRUNTIME_DOCKER_IMAGE} -f ./Dockerfile.ort ${CMAKE_CURRENT_SOURCE_DIR}
       COMMAND docker rm onnxruntime_backend_ort || echo 'error ignored...' || true
       COMMAND docker create --name onnxruntime_backend_ort ${TRITON_ONNXRUNTIME_DOCKER_IMAGE}
       COMMAND rm -fr onnxruntime

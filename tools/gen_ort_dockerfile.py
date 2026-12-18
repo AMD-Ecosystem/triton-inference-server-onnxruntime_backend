@@ -180,6 +180,22 @@ def target_platform():
     return platform.system().lower()
 
 
+def migraphx_deb_identity(package_version):
+    """Map build.py version tags to debian12 pool prefix + filename version.
+
+    The pool uses amdrocm10-migraphx_2.19.0-1, not
+    amdrocm-migraphx_2.19.0+rocm10.2.0 (that URL 404s).
+    """
+    v = package_version or ""
+    if "2.19" in v or "rocm10.2" in v:
+        return "amdrocm10-migraphx", "2.19.0-1"
+    if "2.18" in v:
+        return "amdrocm10-migraphx", "2.18.0-1"
+    if "2.17" in v or "rocm10.0" in v:
+        return "amdrocm-migraphx", "2.17.0+rocm10.0.0"
+    return "amdrocm10-migraphx", v if v else "2.19.0-1"
+
+
 def dockerfile_common():
     df = """
 ARG BASE_IMAGE={}
@@ -532,22 +548,116 @@ RUN SP=$(python3 -c "import site; print(site.getsitepackages()[0])") && \\
     ldconfig && \\
     ls -l $DST
 
-# C headers are not in the pip wheel. Copy the ORT 1.29.0 public headers that
-# are vendored with this backend (tools/ort_headers/1.29.0). They are copied
-# from the build context rather than downloaded, because GitHub raw paths for
-# microsoft/onnxruntime are not reachable from every build host.
+# C/C++ headers are not in the pip wheel. Copy tools/ort_headers/1.29.0/
+# (same layout as rocm10.2_r26.10). C++ headers are required to compile
+# onnxruntime-ep-amdgpu. build.py must not hipify this folder: hipify-perl
+# rewrites any *.h that mentions cuda.
 COPY tools/ort_headers/1.29.0/ /opt/onnxruntime/include/
-RUN ls -l /opt/onnxruntime/include /opt/onnxruntime/lib
+RUN test -f /opt/onnxruntime/include/onnxruntime_cxx_api.h && \\
+    grep -q 'include <algorithm>' /opt/onnxruntime/include/onnxruntime_cxx_inline.h && \\
+    ls -l /opt/onnxruntime/include /opt/onnxruntime/lib
 
 RUN cd /opt/onnxruntime/lib && \\
     for i in `find . -mindepth 1 -maxdepth 1 -type f -name '*\\.so*'`; do \\
         patchelf --set-rpath '$ORIGIN' $i || true; \\
     done
 """
+        # pip onnxruntime-ep-migraphx is the unfixed wheel (no PREWARM_STAGING /
+        # PRIVATE_CAPTURE_STREAM). When --migraphx-ep-repo is set, rebuild
+        # libmigraphx-ep.so from that git ref and overlay it.
+        if FLAGS.migraphx_ep_repo:
+            pkg_prefix, pkg_file_ver = migraphx_deb_identity(
+                FLAGS.migraphx_package_version
+            )
+            df += """
+#
+# Rebuild libmigraphx-ep.so from --migraphx-ep-repo / --migraphx-ep-branch.
+# amdrocm10-migraphx-dev provides find_package(migraphx). ROCm 10 installs
+# that cmake package under /opt/rocm/extras-10, not /opt/rocm/lib/cmake.
+# After overlay, patchelf $ORIGIN so the plugin finds libmigraphx_c.so.3 next
+# to itself in backends/onnxruntime (extras-10 is not in the final image).
+#
+ARG MIGRAPHX_PACKAGE_URL={pkg_url}
+ARG MIGRAPHX_PACKAGE_PREFIX={pkg_prefix}
+ARG MIGRAPHX_PACKAGE_VERSION={pkg_file_ver}
+ARG MIGRAPHX_EP_REPO={ep_repo}
+ARG MIGRAPHX_EP_BRANCH={ep_branch}
+ARG MIGRAPHX_EP_CACHE_BUST
+ARG ONNXRUNTIME_BUILD_CONFIG={ort_config}
+RUN mkdir -p /opt/onnxruntime/lib/cmake/onnxruntime && \\
+    printf '%s\\n' \\
+      'get_filename_component(_ort_root "${{CMAKE_CURRENT_LIST_DIR}}/../../.." ABSOLUTE)' \\
+      'add_library(onnxruntime::onnxruntime SHARED IMPORTED)' \\
+      'set_target_properties(onnxruntime::onnxruntime PROPERTIES' \\
+      ' IMPORTED_LOCATION "${{_ort_root}}/lib/libonnxruntime.so"' \\
+      ' INTERFACE_INCLUDE_DIRECTORIES "${{_ort_root}}/include")' \\
+      > /opt/onnxruntime/lib/cmake/onnxruntime/onnxruntimeConfig.cmake
+RUN set -e && \\
+    (command -v curl >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git)) && \\
+    cd /tmp && \\
+    PKG_VER_URL="$(printf '%s' "${{MIGRAPHX_PACKAGE_VERSION}}" | sed 's/+/%2B/g')" && \\
+    echo "Downloading ${{MIGRAPHX_PACKAGE_PREFIX}}_${{MIGRAPHX_PACKAGE_VERSION}} from ${{MIGRAPHX_PACKAGE_URL}}" && \\
+    curl -fSL -o ${{MIGRAPHX_PACKAGE_PREFIX}}_${{MIGRAPHX_PACKAGE_VERSION}}_amd64.deb ${{MIGRAPHX_PACKAGE_URL}}/${{MIGRAPHX_PACKAGE_PREFIX}}_${{PKG_VER_URL}}_amd64.deb && \\
+    curl -fSL -o ${{MIGRAPHX_PACKAGE_PREFIX}}-dev_${{MIGRAPHX_PACKAGE_VERSION}}_amd64.deb ${{MIGRAPHX_PACKAGE_URL}}/${{MIGRAPHX_PACKAGE_PREFIX}}-dev_${{PKG_VER_URL}}_amd64.deb && \\
+    (dpkg -i --force-depends /tmp/${{MIGRAPHX_PACKAGE_PREFIX}}_*.deb /tmp/${{MIGRAPHX_PACKAGE_PREFIX}}-dev_*.deb || (apt-get update && apt-get install -f -y)) && \\
+    rm -f /tmp/${{MIGRAPHX_PACKAGE_PREFIX}}*.deb && \\
+    find /opt/rocm \\( -name 'migraphx-config.cmake' -o -name 'migraphxConfig.cmake' \\) | tee /tmp/migraphx_cmake_files.txt && \\
+    if [ ! -s /tmp/migraphx_cmake_files.txt ]; then echo "ERROR: migraphx-config.cmake not found under /opt/rocm after dpkg"; exit 1; fi
+RUN echo "MIGraphX plugin EP cache-bust token: ${{MIGRAPHX_EP_CACHE_BUST}}" && \\
+    set -e && \\
+    (command -v git >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends git ca-certificates)) && \\
+    cd /workspace && rm -rf onnxruntime-ep-amdgpu && git init onnxruntime-ep-amdgpu && \\
+    git -C onnxruntime-ep-amdgpu remote add origin ${{MIGRAPHX_EP_REPO}} && \\
+    git -C onnxruntime-ep-amdgpu fetch --depth 1 origin ${{MIGRAPHX_EP_BRANCH}} && \\
+    git -C onnxruntime-ep-amdgpu checkout --detach FETCH_HEAD && \\
+    git -C onnxruntime-ep-amdgpu submodule update --init --recursive && \\
+    cd onnxruntime-ep-amdgpu && \\
+    pip3 install --no-cache-dir --upgrade ninja "packaging>=24.2" cmake==4.2.3 && \\
+    MGX_EP_CMAKE_BIN=$(python3 -c "import cmake, os; print(os.path.join(os.path.dirname(cmake.__file__), 'data', 'bin'))") && \\
+    export PATH="$MGX_EP_CMAKE_BIN:$PATH" && \\
+    export CXXFLAGS="-D__HIP_PLATFORM_AMD__=1 -w -I/opt/rocm/include" && \\
+    if [ -f /opt/rocm/extras-10/lib/cmake/migraphx/migraphx-config.cmake ]; then \\
+      MGX_HOME=/opt/rocm/extras-10; \\
+    elif [ -f /opt/rocm/lib/cmake/migraphx/migraphx-config.cmake ]; then \\
+      MGX_HOME=/opt/rocm; \\
+    else \\
+      echo "ERROR: migraphx-config.cmake not in extras-10 or /opt/rocm/lib/cmake/migraphx"; \\
+      cat /tmp/migraphx_cmake_files.txt || true; \\
+      exit 1; \\
+    fi && \\
+    echo "Using MIGraphX cmake package at $MGX_HOME" && \\
+    ./build.sh --config ${{ONNXRUNTIME_BUILD_CONFIG}} \\
+      --cmake_generator Ninja \\
+      --cmake_path "$MGX_EP_CMAKE_BIN/cmake" \\
+      --onnxrt_home /opt/onnxruntime \\
+      --use_migraphx \\
+      --migraphx_home "$MGX_HOME" \\
+      --compile_no_warning_as_error \\
+      --parallel $(nproc) \\
+      --build_dir build.EP.MGX \\
+      --hip_path /opt/rocm && \\
+    if [ ! -f build.EP.MGX/${{ONNXRUNTIME_BUILD_CONFIG}}/src/migraphx/libmigraphx-ep.so ]; then \\
+      echo "ERROR: MIGraphX plugin EP build failed; libmigraphx-ep.so not found"; \\
+      exit 1; \\
+    fi && \\
+    cp build.EP.MGX/${{ONNXRUNTIME_BUILD_CONFIG}}/src/migraphx/libmigraphx-ep.so /opt/onnxruntime/lib/ && \\
+    patchelf --set-rpath '$ORIGIN' /opt/onnxruntime/lib/libmigraphx-ep.so && \\
+    SP=$(python3 -c "import site; print(site.getsitepackages()[0])") && \\
+    mkdir -p $SP/onnxruntime_ep_migraphx && \\
+    cp /opt/onnxruntime/lib/libmigraphx-ep.so $SP/onnxruntime_ep_migraphx/libmigraphx-ep.so && \\
+    echo "MIGraphX plugin EP rebuilt from ${{MIGRAPHX_EP_REPO}} @ ${{MIGRAPHX_EP_BRANCH}}"
+""".format(
+                pkg_url=FLAGS.migraphx_package_url,
+                pkg_prefix=pkg_prefix,
+                pkg_file_ver=pkg_file_ver,
+                ep_repo=FLAGS.migraphx_ep_repo,
+                ep_branch=FLAGS.migraphx_ep_branch,
+                ort_config=FLAGS.ort_build_config,
+            )
         # Write dockerfile and return early for ROCm
         with open(output_file, "w") as dfile:
             dfile.write(df)
-        return
+            return
 
     df += """
 #
@@ -781,6 +891,31 @@ if __name__ == "__main__":
         type=str,
         default="release/rocm-rel-7.2",
         help="MIGraphX git branch for build-from-source.",
+    )
+    parser.add_argument(
+        "--migraphx-package-url",
+        type=str,
+        default="https://stable.repo.amd.com/rocm/migraphx/packages/debian12/pool/main",
+        help="Base URL of the prebuilt amdrocm-migraphx .deb pool.",
+    )
+    parser.add_argument(
+        "--migraphx-package-version",
+        type=str,
+        default="2.19.0+rocm10.2.0",
+        help="Version tag from build.py; mapped to the debian12 pool filename.",
+    )
+    parser.add_argument(
+        "--migraphx-ep-repo",
+        type=str,
+        default="",
+        help="onnxruntime-ep-amdgpu git URL. When set, rebuild libmigraphx-ep.so "
+        "from this repo instead of keeping the pip wheel.",
+    )
+    parser.add_argument(
+        "--migraphx-ep-branch",
+        type=str,
+        default="",
+        help="onnxruntime-ep-amdgpu git branch, tag, or commit.",
     )
 
     FLAGS = parser.parse_args()
